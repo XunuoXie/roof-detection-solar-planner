@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0f7b5f" />
   <title>碳减排规划 · 街区碳账本</title>
   <link rel="stylesheet" href="/vendor/leaflet.css" />
-  <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="/style.css?v=roof-edit-2" />
 </head>
 <body>
   <div id="map"></div>
@@ -63,8 +63,18 @@
   <div class="draw-actions">
     <button id="btn-draw" class="pill primary">画区域</button>
     <button id="btn-demo" class="pill">示例区域</button>
+    <button id="btn-add-roof" class="pill" hidden>补画屋顶</button>
     <button id="btn-finish" class="pill accent" hidden>完成分析</button>
     <button id="btn-cancel" class="pill ghost" hidden>取消</button>
+  </div>
+
+  <div class="roof-edit-bar" id="roof-edit-bar" hidden>
+    <span id="roof-edit-label" role="status"></span>
+    <div class="roof-edit-actions">
+      <button id="roof-edit-undo" type="button" class="pill" title="撤销上一点" aria-label="撤销上一点" hidden>↶</button>
+      <button id="roof-edit-cancel" type="button" class="pill">取消</button>
+      <button id="roof-edit-save" type="button" class="pill primary">保存屋顶</button>
+    </div>
   </div>
 
   <section class="sheet" id="sheet">
@@ -77,8 +87,7 @@
         <h2>开始一次测算</h2>
         <p>在地图上圈出园区或街区，查看屋顶光伏面积、组件排布与发电估算。</p>
         <ul class="facts">
-          <li><b>2,403,467</b> 栋杭州建筑已入库</li>
-          <li><b>WGS-84</b> 轮廓 · 面积自动计算</li>
+          <li><b>BONAI / LOFT</b> 卫星影像屋顶识别</li>
           <li><b>Qwen-VL</b> 卫星影像校核（可选）</li>
         </ul>
       </div>
@@ -99,6 +108,6 @@
   <div class="toast" id="toast" hidden></div>
 
   <script src="/vendor/leaflet.js"></script>
-  <script src="/app.js"></script>
+  <script src="/app.js?v=gongshu-start-1"></script>
 </body>
 </html>

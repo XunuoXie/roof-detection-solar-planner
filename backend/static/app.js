@@ -46,12 +46,16 @@ function toWgs(lng, lat) {
 /* ---------- 地图 ---------- */
 const CHINA_VIEW = { center: [35.5, 104.0], zoom: 4 };
 const CITY_VIEW = { center: CENTER, zoom: 15 };
+const GONGSHU_VIEW = { center: [30.3283, 120.1487], zoom: 14 };
+const SATELLITE_TILE_ZOOM = 18;
+const MAX_MAP_ZOOM = 21;
 
 const map = L.map("map", { zoomControl: false, attributionControl: true })
-  .setView(CHINA_VIEW.center, CHINA_VIEW.zoom);
+  .setView(GONGSHU_VIEW.center, GONGSHU_VIEW.zoom);
 L.control.zoom({ position: "topright" }).addTo(map);
 L.tileLayer(API + "/api/tiles/{z}/{x}/{y}.png?v=2", {
-  maxZoom: 18,
+  maxNativeZoom: SATELLITE_TILE_ZOOM,
+  maxZoom: MAX_MAP_ZOOM,
   attribution: "© 高德地图",
 }).addTo(map);
 
@@ -313,15 +317,17 @@ const state = {
   sitePolygonWgs: null,
   result: null,
   vision: null,
-  hiddenTiny: 0,
 };
 
 const $ = (id) => document.getElementById(id);
+const SELECTION_STYLE = { color: "#fff", weight: 2, dashArray: "6 5", fill: false, interactive: false };
 const fmt = (n, d = 0) => (n === null || n === undefined || isNaN(n))
   ? "—" : Number(n).toLocaleString("zh-CN", { maximumFractionDigits: d });
 
 /* ---------- 绘制 ---------- */
 function startDraw() {
+  if (roofEdit) return;
+  clearRoof();
   if (map.getZoom() < 13) {
     toast("先放大地图到街区级，圈得太大会算不准");
   }
@@ -330,6 +336,7 @@ function startDraw() {
   state.points = [];
   $("btn-draw").hidden = true;
   $("btn-demo").hidden = true;
+  $("btn-add-roof").hidden = true;
   $("btn-finish").hidden = false;
   $("btn-cancel").hidden = false;
   $("draw-hint").hidden = false;
@@ -370,6 +377,13 @@ function addPoint(latlng) {
 }
 
 map.on("click", (e) => {
+  if (roofEdit) {
+    if (!roofEdit.feature) {
+      roofEdit.parts[0][0].push([e.latlng.lat, e.latlng.lng]);
+      refreshRoofDraft();
+    }
+    return;
+  }
   if (!state.drawing) {
     if (roof.poly) clearRoof();
     return;
@@ -389,16 +403,16 @@ async function finishDraw() {
   state.sitePolygonWgs = wgs;
   cancelDraw();
   if (state.ringLayer) map.removeLayer(state.ringLayer);
-  state.ringLayer = L.polygon(gcj.map(([lng, lat]) => [lat, lng]), {
-    color: "#0f7b5f", weight: 2, fillColor: "#0f7b5f", fillOpacity: 0.08,
-  }).addTo(map);
+  state.ringLayer = L.polygon(gcj.map(([lng, lat]) => [lat, lng]), SELECTION_STYLE).addTo(map);
   map.fitBounds(state.ringLayer.getBounds(), { padding: [24, 24] });
   await runAnalyze();
 }
 
 async function runAnalyze() {
   state.vision = null;
-  showLoading("正在计算建筑与减碳潜力…");
+  state.result = null;
+  $("btn-add-roof").hidden = true;
+  showLoading("正在识别卫星影像中的屋顶…");
   try {
     const body = {
       polygon: { type: "Polygon", coordinates: [state.sitePolygonWgs] },
@@ -411,9 +425,7 @@ async function runAnalyze() {
     });
     if (!r.ok) throw new Error((await r.json()).detail || `HTTP ${r.status}`);
     state.result = await r.json();
-    clearRoof();
-    drawBuildings(state.result.features);
-    renderResult();
+    displayRoofResult();
     pushHistory();
     showSheet();
     $("sheet").classList.add("expanded");
@@ -425,9 +437,6 @@ async function runAnalyze() {
 }
 
 /* ---------- 建筑渲染 ---------- */
-// 小于此面积的轮廓多为检测碎片（树阵/水面/车辆列/施工场地），不绘制
-const MIN_BUILDING_AREA = 20;
-
 function wgsRingToGcj(coords) {
   const line = coords.map(([lng, lat]) => {
     const g = toGcj(lng, lat);
@@ -438,21 +447,17 @@ function wgsRingToGcj(coords) {
 function drawBuildings(fc) {
   clearRoof();
   if (state.buildingLayer) map.removeLayer(state.buildingLayer);
-  state.hiddenTiny = 0;
   if (!fc || !fc.features.length) return;
   const layer = L.layerGroup();
   fc.features.forEach((f) => {
     const area = f.properties.area || 0;
-    // < 20 m² 多为检测碎片（树阵/施工场地/车辆列），不画，但在图例里报数
-    if (area < MIN_BUILDING_AREA) { state.hiddenTiny++; return; }
-    const ring = f.geometry.type === "Polygon"
-      ? f.geometry.coordinates[0]
-      : f.geometry.coordinates[0][0];
+    const parts = f.geometry.type === "Polygon" ? [f.geometry.coordinates] : f.geometry.coordinates;
     const color = area > 3000 ? "#c2410c" : area > 800 ? "#0f7b5f" : "#4d8f7b";
-    const poly = L.polygon(wgsRingToGcj(ring), {
-      color, weight: 1, fillColor: color, fillOpacity: 0.35,
+    const poly = L.polygon(parts.map((part) => part.map(wgsRingToGcj)), {
+      color, weight: 2, fillColor: color, fillOpacity: 0.42,
     });
     poly.on("click", (e) => {
+      if (roofEdit) return;
       L.DomEvent.stopPropagation(e);
       selectBuilding(poly, f);
     });
@@ -491,7 +496,7 @@ function pointInRing(x, y, ring) {
 }
 
 /** 在屋顶多边形内排布光伏板，返回板阵多边形（[lat,lng]）与统计 */
-function layoutPvPanels(ringGcj) {
+function layoutPvPanels(ringGcj, holes = []) {
   const n = ringGcj.length;
   const oLat = ringGcj.reduce((s, p) => s + p[0], 0) / n;
   const oLng = ringGcj.reduce((s, p) => s + p[1], 0) / n;
@@ -505,6 +510,10 @@ function layoutPvPanels(ringGcj) {
   const toRot = ([x, y]) => [x * c + y * s, -x * s + y * c];
   const toWorld = ([x, y]) => [x * c - y * s, x * s + y * c];
   const rotRing = ringM.map(toRot);
+  const rotHoles = holes.map((hole) => hole.map(([lat, lng]) =>
+    toRot([(lng - oLng) * mx, (lat - oLat) * M_PER_DEG])));
+  const onRoof = (x, y) => pointInRing(x, y, rotRing) &&
+    !rotHoles.some((hole) => pointInRing(x, y, hole));
   const xs = rotRing.map((p) => p[0]);
   const ys = rotRing.map((p) => p[1]);
   const minX = Math.min(...xs), maxX = Math.max(...xs);
@@ -516,11 +525,10 @@ function layoutPvPanels(ringGcj) {
   for (let y = minY + PV.margin; y + PV.h <= maxY - PV.margin; y += PV.h + PV.rowGap) {
     let start = null, end = null;
     for (let x = minX + PV.margin; x + PV.w <= maxX - PV.margin; x += PV.w) {
-      const fit = pointInRing(x + PV.w / 2, y + PV.h / 2, rotRing)
-        && pointInRing(x, y, rotRing)
-        && pointInRing(x + PV.w, y, rotRing)
-        && pointInRing(x, y + PV.h, rotRing)
-        && pointInRing(x + PV.w, y + PV.h, rotRing);
+      const fit = onRoof(x + PV.w / 2, y + PV.h / 2) && onRoof(x, y)
+        && onRoof(x + PV.w, y) && onRoof(x, y + PV.h) && onRoof(x + PV.w, y + PV.h)
+        && !rotHoles.some((hole) => hole.some(([hx, hy]) =>
+          hx >= x && hx <= x + PV.w && hy >= y && hy <= y + PV.h));
       if (fit) {
         if (start === null) start = x;
         end = x + PV.w;
@@ -540,13 +548,7 @@ function layoutPvPanels(ringGcj) {
     })
   );
 
-  return {
-    polys,
-    count,
-    kwp: (count * PV.watt) / 1000,
-    width: Math.round((maxX - minX) * 10) / 10,
-    height: Math.round((maxY - minY) * 10) / 10,
-  };
+  return { polys, count };
 }
 
 function clearRoof() {
@@ -571,12 +573,12 @@ function selectBuilding(poly, f) {
   poly.setStyle({ color: "#1d4ed8", weight: 3, fillOpacity: 0.12 });
   poly.bringToFront();
 
-  const ring = f.geometry.type === "Polygon"
-    ? f.geometry.coordinates[0]
-    : f.geometry.coordinates[0][0];
-  const layout = layoutPvPanels(wgsRingToGcj(ring));
+  const parts = f.geometry.type === "Polygon" ? [f.geometry.coordinates] : f.geometry.coordinates;
+  const layouts = parts.map(([outer, ...holes]) =>
+    layoutPvPanels(wgsRingToGcj(outer), holes.map(wgsRingToGcj)));
+  const count = layouts.reduce((sum, part) => sum + part.count, 0);
 
-  roof.panels = L.layerGroup(layout.polys.map((pts) => L.polygon(pts, {
+  roof.panels = L.layerGroup(layouts.flatMap((part) => part.polys).map((pts) => L.polygon(pts, {
     color: "#93c5fd", weight: 0.4, fillColor: "#2563eb", fillOpacity: 0.8,
     interactive: false,
   }))).addTo(map);
@@ -589,12 +591,134 @@ function selectBuilding(poly, f) {
       <button class="rc-close" id="rc-close" title="取消选中">×</button>
     </div>
     <div class="rc-row"><span>屋顶面积</span><b>${fmt(f.properties.area, 1)} m²</b></div>
-    <div class="rc-row"><span>外接尺寸</span><b>${layout.width} × ${layout.height} m</b></div>
-    <div class="rc-row"><span>高度</span><b>${f.properties.height ? fmt(f.properties.height, 1) + " m" : "未标注"}</b></div>
-    <div class="rc-hero">几何满铺上限 <b>${layout.count}</b> 块 · 约 <b>${fmt(layout.kwp, 1)}</b> kWp</div>
+    <div class="rc-row"><span>轮廓来源</span><b>${f.properties.source === "manual" ? "手动补画" :
+      f.properties.source === "edited" ? "人工校正" : `模型 ${fmt(f.properties.score * 100, 1)}%`}</b></div>
+    <div class="rc-row"><span>组件面积</span><b>${fmt(count * PV.w * PV.h, 1)} m²</b></div>
+    <div class="rc-hero">几何排布估算 <b>${count}</b> 块 · 约 <b>${fmt(count * PV.watt / 1000, 1)}</b> kWp</div>
     <p class="rc-note">按 2.278 × 1.134 m 组件、0.6 m 边缘退让、2 cm 行距排布。未考虑检修通道、屋顶设备、女儿墙阴影与结构荷载，实际工程通常按 60–75% 折算。</p>
+    <div class="roof-card-actions">
+      <button class="mini-btn" id="rc-edit" type="button" ${state.result.features_truncated ? "disabled" : ""}>编辑轮廓</button>
+      <button class="mini-btn danger" id="rc-remove" type="button" ${state.result.features_truncated ? "disabled" : ""}>移除屋顶</button>
+    </div>
   `;
   $("rc-close").onclick = clearRoof;
+  $("rc-edit").onclick = () => startRoofEdit(f, poly);
+  $("rc-remove").onclick = () => {
+    if (window.confirm("从本次光伏测算中移除这栋屋顶？")) {
+      saveRoofFeatures(state.result.features.features.filter((item) => item !== f));
+    }
+  };
+}
+
+/* ---------- 屋顶校正 ---------- */
+let roofEdit = null;
+
+function displayRoofResult() {
+  drawBuildings(state.result.features);
+  renderResult();
+  $("btn-add-roof").hidden = Boolean(state.result.features_truncated);
+}
+
+function startRoofEdit(feature = null, polygon = null) {
+  if (roofEdit || !state.result?.features || state.result.features_truncated) return;
+  const parts = feature ? (feature.geometry.type === "Polygon"
+    ? [feature.geometry.coordinates] : feature.geometry.coordinates) : [[[]]];
+  roofEdit = {
+    feature, polygon, sheetOpen: !$("sheet").classList.contains("closed"),
+    parts: parts.map((part) => part.map((ring) => wgsRingToGcj(ring.slice(0, -1)))),
+    preview: L.polygon([], { color: "#ffd260", weight: 2, fillOpacity: 0.22, interactive: false }).addTo(map),
+    handles: L.layerGroup().addTo(map),
+  };
+  clearRoof();
+  if (polygon) state.buildingLayer.removeLayer(polygon);
+  toggleHistory(false);
+  toggleMapSearch(false);
+  hideSheet();
+  document.body.classList.add("roof-editing");
+  $("roof-edit-bar").hidden = false;
+  $("roof-edit-undo").hidden = Boolean(feature);
+  if (polygon) map.fitBounds(polygon.getBounds(), {
+    paddingTopLeft: [36, 110], paddingBottomRight: [36, 100], maxZoom: MAX_MAP_ZOOM,
+  });
+  refreshRoofDraft();
+}
+
+function refreshRoofDraft() {
+  const edit = roofEdit;
+  edit.preview.setLatLngs(edit.parts);
+  edit.handles.clearLayers();
+  const icon = L.divIcon({ className: "roof-edit-vertex", iconSize: [18, 18], iconAnchor: [9, 9] });
+  for (const part of edit.parts) {
+    for (const ring of part) {
+      ring.forEach((point, index) => {
+        const marker = L.marker(point, { icon, draggable: true, keyboard: false }).addTo(edit.handles);
+        marker.on("drag", () => {
+          const { lat, lng } = marker.getLatLng();
+          ring[index] = [lat, lng];
+          edit.preview.setLatLngs(edit.parts);
+        });
+      });
+    }
+  }
+  const count = edit.parts[0][0].length;
+  $("roof-edit-label").textContent = edit.feature ? "拖动顶点校正轮廓" : `补画屋顶 · ${count} 个顶点`;
+  $("roof-edit-save").disabled = !edit.feature && count < 3;
+  $("roof-edit-undo").disabled = count === 0;
+}
+
+function finishRoofEdit(restorePolygon = true) {
+  const edit = roofEdit;
+  if (!edit) return;
+  map.removeLayer(edit.preview);
+  map.removeLayer(edit.handles);
+  if (restorePolygon && edit.polygon) state.buildingLayer.addLayer(edit.polygon);
+  roofEdit = null;
+  document.body.classList.remove("roof-editing");
+  $("roof-edit-bar").hidden = true;
+  if (edit.sheetOpen) showSheet();
+}
+
+async function saveRoofFeatures(features) {
+  const result = state.result;
+  if (!result || result.features_truncated || !$("loading").hidden) return;
+  showLoading("正在重新测算光伏方案…");
+  try {
+    const response = await fetch(API + "/api/site/roof-edits", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ polygon: { type: "Polygon", coordinates: [state.sitePolygonWgs] }, features }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || "保存失败");
+    if (state.result !== result) return;
+    finishRoofEdit(false);
+    state.result = data;
+    displayRoofResult();
+    toast(pushHistory() ? "屋顶已保存，光伏方案已更新" : "测算已更新，浏览器未能保存历史");
+  } catch (error) {
+    toast(error.message || "保存屋顶失败");
+  } finally {
+    hideLoading();
+  }
+}
+
+function saveRoofDraft() {
+  if (!roofEdit || $("roof-edit-save").disabled) return;
+  const feature = roofEdit.feature;
+  const features = state.result.features.features;
+  const parts = roofEdit.parts.map((part) => part.map((ring) => {
+    const coords = ring.map(([lat, lng]) => toWgs(lng, lat));
+    return [...coords, coords[0]];
+  }));
+  const newId = Math.min(0, ...features.map((item) => item.properties.id)) - 1;
+  const updated = {
+    type: "Feature",
+    geometry: parts.length === 1 ? { type: "Polygon", coordinates: parts[0] }
+      : { type: "MultiPolygon", coordinates: parts },
+    properties: { id: feature?.properties.id ?? newId,
+      source: !feature || feature.properties.source === "manual" ? "manual" : "edited" },
+  };
+  saveRoofFeatures(feature ? features.map((item) => item === feature ? updated : item) : [...features, updated]);
 }
 
 /* ---------- 结果面板 ---------- */
@@ -610,7 +734,7 @@ function renderResult() {
   $("sheet-body").innerHTML = `
     <div class="site-head">
       <h2>测算结果</h2>
-      <span>${fmt(d.site.area_ha, 2)} 公顷</span>
+      <span>${d.roof_detection.manually_reviewed ? "人工校正" : "BONAI / LOFT"} · ${fmt(d.site.area_ha, 2)} 公顷</span>
     </div>
 
     <div class="stats">
@@ -619,11 +743,11 @@ function renderResult() {
         <div class="v">${fmt(t.co2_t_year, 1)} <small>吨 CO₂ / 年（20 年 ${fmt(t.co2_t_20y)} 吨）</small></div>
       </div>
       <div class="stat">
-        <div class="k">建筑轮廓</div>
+        <div class="k">识别屋顶</div>
         <div class="v">${fmt(b.count)} <small>栋</small></div>
       </div>
       <div class="stat">
-        <div class="k">建筑占地</div>
+        <div class="k">屋顶投影面积</div>
         <div class="v">${fmt(b.footprint_m2 / 10000, 2)} <small>公顷</small></div>
       </div>
       <div class="stat">
@@ -665,19 +789,13 @@ function renderResult() {
         </div>`).join("")}
     </div>
 
-    <div class="section-title">地图配色 <span>${state.hiddenTiny ? "已隐藏 " + state.hiddenTiny + " 个 &lt;20 m² 碎片" : ""}</span></div>
+    ${b.count ? "" : '<p class="vision-note">圈选范围内未识别到符合面积阈值的屋顶。</p>'}
+    <div class="section-title">地图配色</div>
     <div class="legend">
       <span><i style="background:#c2410c"></i>大型 &gt; 3000 m²</span>
       <span><i style="background:#0f7b5f"></i>中型 800–3000 m²</span>
       <span><i style="background:#4d8f7b"></i>小型 &lt; 800 m²</span>
       <span><i style="background:#2563eb"></i>点击后锁定并排板</span>
-    </div>
-
-    <div class="section-title">建筑画像</div>
-    <div class="vision-rows">
-      <div class="row"><span>平均高度</span><b>${b.avg_height_m ? fmt(b.avg_height_m, 1) + " m" : "无数据"}</b></div>
-      <div class="row"><span>高度覆盖率</span><b>${fmt(b.height_known_pct, 1)}%</b></div>
-      <div class="row"><span>屋顶类型</span><b>${Object.entries(b.roof_mix).map(([k, x]) => k + " " + fmt(x / 1000, 1) + " 千 m²").join(" · ") || "按混合屋面估算"}</b></div>
     </div>
 
     <div class="section-title">影像校核 ${visionBtn}</div>
@@ -743,17 +861,16 @@ async function runVision() {
 
 /* ---------- 示例区域 ---------- */
 async function demoArea() {
-  // 文三路—教工路一带的居住街区（WGS）
+  if (roofEdit) return;
+  // WGS-84 bounds inset from the first large-roof trial patch.
   const wgs = [
-    [120.1280, 30.2822], [120.1342, 30.2820],
-    [120.1345, 30.2782], [120.1282, 30.2784], [120.1280, 30.2822],
+    [120.33424, 30.23059], [120.33966, 30.23059],
+    [120.33966, 30.23529], [120.33424, 30.23529], [120.33424, 30.23059],
   ];
   state.sitePolygonWgs = wgs;
   const gcj = wgs.map(([lng, lat]) => { const g = toGcj(lng, lat); return [g[1], g[0]]; });
   if (state.ringLayer) map.removeLayer(state.ringLayer);
-  state.ringLayer = L.polygon(gcj, {
-    color: "#0f7b5f", weight: 2, fillColor: "#0f7b5f", fillOpacity: 0.08,
-  }).addTo(map);
+  state.ringLayer = L.polygon(gcj, SELECTION_STYLE).addTo(map);
   map.fitBounds(state.ringLayer.getBounds(), { padding: [24, 24] });
   await runAnalyze();
 }
@@ -801,8 +918,9 @@ function loadHistory() {
 function saveHistory(list) {
   try {
     localStorage.setItem(HIST_KEY, JSON.stringify(list.slice(0, HIST_MAX)));
+    return true;
   } catch (e) {
-    // 隐私模式或配额写满时静默失败，不影响主流程
+    return false;
   }
 }
 
@@ -833,9 +951,10 @@ function pushHistory() {
     invest_wan: d.totals.invest_wan,
     ring,
   };
+  if (d.roof_detection.manually_reviewed) rec.correctedResult = d;
   if (i >= 0) list.splice(i, 1);
   list.unshift(rec);
-  saveHistory(list);
+  return saveHistory(list);
 }
 
 function renderHistory() {
@@ -859,6 +978,7 @@ function toggleHistory(force) {
 }
 
 async function restoreHistory(id) {
+  if (roofEdit) return;
   const rec = loadHistory().find((r) => r.id === id);
   if (!rec || !rec.ring) return;
   toggleHistory(false);
@@ -866,10 +986,14 @@ async function restoreHistory(id) {
   state.vision = null;
   const gcj = rec.ring.map(([lng, lat]) => { const g = toGcj(lng, lat); return [g[1], g[0]]; });
   if (state.ringLayer) map.removeLayer(state.ringLayer);
-  state.ringLayer = L.polygon(gcj, {
-    color: "#0f7b5f", weight: 2, fillColor: "#0f7b5f", fillOpacity: 0.08,
-  }).addTo(map);
+  state.ringLayer = L.polygon(gcj, SELECTION_STYLE).addTo(map);
   map.fitBounds(state.ringLayer.getBounds(), { padding: [24, 24] });
+  if (rec.correctedResult) {
+    state.result = rec.correctedResult;
+    displayRoofResult();
+    showSheet();
+    return;
+  }
   await runAnalyze();
 }
 
@@ -1030,6 +1154,14 @@ $("btn-draw").onclick = startDraw;
 $("btn-cancel").onclick = cancelDraw;
 $("btn-finish").onclick = finishDraw;
 $("btn-demo").onclick = demoArea;
+$("btn-add-roof").onclick = () => startRoofEdit();
+$("roof-edit-save").onclick = saveRoofDraft;
+$("roof-edit-cancel").onclick = () => finishRoofEdit();
+$("roof-edit-undo").onclick = () => {
+  if (!roofEdit || roofEdit.feature) return;
+  roofEdit.parts[0][0].pop();
+  refreshRoofDraft();
+};
 $("btn-locate").onclick = () => map.flyTo(CITY_VIEW.center, CITY_VIEW.zoom, { duration: 1.4 });
 $("btn-china").onclick = () => map.flyTo(CHINA_VIEW.center, CHINA_VIEW.zoom, { duration: 1.2 });
 $("sheet-handle").onclick = () => $("sheet").classList.toggle("expanded");

@@ -22,6 +22,7 @@ html, body {
 
 #map { position: absolute; inset: 0; z-index: 0; background: #dfe6e2; }
 .leaflet-control-attribution { font-size: 9px; opacity: .6; }
+#map .leaflet-top.leaflet-right { top: calc(52px + env(safe-area-inset-top, 0px)); }
 
 .topbar {
   position: absolute; top: 0; left: 0; right: 0; z-index: 500;
@@ -209,6 +210,26 @@ html, body {
 }
 .roof-card .rc-hero b { font-size: 15px; }
 .roof-card .rc-note { font-size: 10.5px; color: var(--muted); margin: 8px 0 0; line-height: 1.45; }
+.roof-card-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.roof-card-actions .mini-btn { border-radius: 6px; }
+.roof-card-actions .danger { color: #9b241a; }
+
+.roof-edit-bar {
+  position: absolute; left: 12px; right: 12px; bottom: calc(16px + var(--safe-b));
+  z-index: 620; width: max-content; max-width: calc(100% - 24px);
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  padding: 8px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--card); box-shadow: 0 4px 18px rgba(22,33,29,.18); font-size: 13px;
+}
+.roof-edit-actions { display: flex; gap: 5px; }
+.roof-edit-actions .pill { border-radius: 6px; padding: 8px 12px; }
+.roof-edit-actions .pill:disabled { opacity: .45; cursor: default; }
+.roof-editing .draw-actions, .roof-editing .scale-hint,
+.roof-editing #btn-reopen { display: none; }
+.roof-edit-vertex {
+  border: 2px solid #704307; border-radius: 50%; background: #ffd260;
+  box-shadow: 0 0 0 2px #fff;
+}
 
 @media (max-width: 759px) {
   .roof-card { left: 12px; right: 12px; width: auto; top: 62px; }

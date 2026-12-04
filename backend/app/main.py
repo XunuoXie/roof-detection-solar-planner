@@ -1,11 +1,13 @@
 """碳减排 H5 后端：区域分析、建筑轮廓、卫星影像与视觉理解。"""
 import json
+import math
 import os
 import re
 
 import httpx
 import shapely
 from shapely.geometry import mapping, shape
+from shapely.ops import unary_union
 from shapely.validation import make_valid
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -14,9 +16,8 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import analysis, imagery, vision
-from .config import AMAP_SECURITY_CODE, AMAP_TILE_URL, AMAP_WEB_KEY, BUILDINGS_TABLE, STATIC_DIR
-from .db import get_conn, init_pool
+from . import analysis, imagery, roofs, vision
+from .config import AMAP_SECURITY_CODE, AMAP_TILE_URL, AMAP_WEB_KEY, STATIC_DIR
 from .geo import polygon_ring, ring_area_m2
 
 app = FastAPI(title="碳减排规划 H5", version="0.1")
@@ -26,44 +27,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 GEO_DIR = STATIC_DIR.parent / "data" / "geo"
 
-MAX_AREA_M2 = 100_000_000      # 100 km²，超过则提示缩小范围
 MAX_FEATURES = 4000
-
-STATS_SQL = f"""
-WITH site AS (SELECT ST_SetSRID(ST_GeomFromGeoJSON(%(geojson)s), 4326) AS g),
-b AS (
-  SELECT roof_shape, "class", height,
-         ST_Area(geom::geography) AS a
-  FROM {BUILDINGS_TABLE}, site
-  WHERE geom && site.g AND ST_Intersects(geom, site.g)
-)
-SELECT count(*) AS n, coalesce(sum(a), 0) AS sum_area,
-       avg(height) AS avg_h, count(height) AS h_n
-FROM b
-"""
-
-DIST_SQL = f"""
-WITH site AS (SELECT ST_SetSRID(ST_GeomFromGeoJSON(%(geojson)s), 4326) AS g),
-b AS (
-  SELECT roof_shape, "class", ST_Area(geom::geography) AS a
-  FROM {BUILDINGS_TABLE}, site
-  WHERE geom && site.g AND ST_Intersects(geom, site.g)
-)
-SELECT coalesce(roof_shape, '') AS shape, coalesce("class", '') AS klass,
-       sum(a) AS area, count(*) AS n
-FROM b GROUP BY 1, 2 ORDER BY area DESC
-"""
-
-FEATURES_SQL = f"""
-WITH site AS (SELECT ST_SetSRID(ST_GeomFromGeoJSON(%(geojson)s), 4326) AS g)
-SELECT id, height,
-       round(ST_Area(geom::geography)::numeric, 1) AS area,
-       ST_AsGeoJSON(ST_SimplifyPreserveTopology(geom, 0.00003)) AS gj
-FROM {BUILDINGS_TABLE}, site
-WHERE geom && site.g AND ST_Intersects(geom, site.g)
-ORDER BY area DESC
-LIMIT %(limit)s
-"""
 
 
 def _geometry(polygon):
@@ -73,14 +37,9 @@ def _geometry(polygon):
     return {"type": "Polygon", "coordinates": [ring]}, ring
 
 
-@app.on_event("startup")
-def _startup():
-    init_pool()
-
-
 @app.get("/api/health")
 def health():
-    return {"ok": True, "table": BUILDINGS_TABLE}
+    return {"ok": True, "roofSource": "bonai-loft", "roofModelConfigured": roofs.ready()}
 
 
 @app.get("/api/config")
@@ -94,27 +53,37 @@ def config():
     }
 
 
-def _stats(geojson):
-    with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(STATS_SQL, {"geojson": json.dumps(geojson)})
-        n, sum_area, avg_h, h_n = cur.fetchone()
-        cur.execute(DIST_SQL, {"geojson": json.dumps(geojson)})
-        rows = cur.fetchall()
-    shapes, classes = {}, {}
-    for shape, klass, area, _n in rows:
-        area = float(area or 0)
-        if shape:
-            shapes[shape] = shapes.get(shape, 0) + area
-        elif klass:
-            classes[klass] = classes.get(klass, 0) + area
-    return {
-        "count": n,
-        "sum_area": float(sum_area or 0),
-        "avg_h": float(avg_h) if avg_h else None,
-        "height_known": int(h_n or 0),
-        "shapes": shapes,
-        "classes": classes,
-    }
+def _detect_roofs(polygon):
+    selection = _site_shape(polygon)
+    try:
+        features, roof_area = roofs.detect(selection)
+    except roofs.InvalidSelection as error:
+        raise HTTPException(400, str(error)) from error
+    except roofs.RoofServiceError as error:
+        raise HTTPException(503, str(error)) from error
+    return roofs.area_m2(selection), features, roof_area
+
+
+def _site_shape(polygon):
+    try:
+        geojson, _ = _geometry(polygon)
+        selection = shape(geojson)
+        if not selection.is_valid or selection.is_empty:
+            raise ValueError("Invalid selection")
+    except (ValueError, TypeError, IndexError, shapely.errors.GEOSException):
+        raise HTTPException(400, "圈选边界无效，请检查顶点") from None
+    return selection
+
+
+def _roof_result(area, features, roof_area, with_features=True):
+    result = analysis.assess(area, {"count": len(features), "sum_area": roof_area,
+                                    "height_known": 0, "shapes": {}, "classes": {}})
+    result["roof_detection"] = {"model": "BONAI / LOFT", "imagery_zoom": roofs.ZOOM,
+                                "min_area_m2": roofs.MIN_ROOF_M2}
+    if with_features:
+        result["features"] = {"type": "FeatureCollection", "features": features[:MAX_FEATURES]}
+        result["features_truncated"] = len(features) > MAX_FEATURES
+    return result
 
 
 @app.post("/api/site/analyze")
@@ -122,47 +91,56 @@ def analyze(body: dict):
     polygon = body.get("polygon")
     if not polygon:
         raise HTTPException(400, "缺少 polygon")
-    try:
-        geojson, ring = _geometry(polygon)
-    except ValueError as e:
-        raise HTTPException(400, str(e)) from e
-    area = ring_area_m2(ring)
-    if area <= 0:
-        raise HTTPException(400, "多边形无效")
-    if area > MAX_AREA_M2:
-        raise HTTPException(400, f"范围过大（{area / 1e6:.1f} km²），请缩小到 100 km² 以内")
+    area, features, roof_area = _detect_roofs(polygon)
+    return _roof_result(area, features, roof_area, body.get("with_features", True))
 
-    st = _stats(geojson)
-    result = analysis.assess(area, st)
 
-    feature_count = min(st["count"], MAX_FEATURES)
-    if body.get("with_features", True):
-        with get_conn() as conn, conn.cursor() as cur:
-            cur.execute(FEATURES_SQL, {
-                "geojson": json.dumps(geojson), "limit": feature_count})
-            feats = [{
-                "type": "Feature",
-                "geometry": json.loads(gj),
-                "properties": {"id": bid, "height": h, "area": a},
-            } for bid, h, a, gj in cur.fetchall()]
-        result["features"] = {"type": "FeatureCollection", "features": feats}
-        result["features_truncated"] = st["count"] > MAX_FEATURES
-
+@app.post("/api/site/roof-edits")
+def roof_edits(body: dict):
+    selection = _site_shape(body.get("polygon"))
+    items = body.get("features")
+    if not isinstance(items, list) or len(items) > MAX_FEATURES:
+        raise HTTPException(400, "屋顶列表无效或数量超限")
+    features, geometries, ids = [], [], set()
+    for index, item in enumerate(items, 1):
+        try:
+            geometry = shape(item["geometry"])
+            props = item["properties"]
+            roof_id = props["id"]
+            if (geometry.geom_type not in {"Polygon", "MultiPolygon"} or not geometry.is_valid
+                    or geometry.is_empty or geometry.has_z or type(roof_id) is not int
+                    or roof_id in ids or not isinstance(props, dict)):
+                raise ValueError
+            clipped = unary_union(list(roofs.polygons(geometry.intersection(selection))))
+            area = roofs.area_m2(clipped)
+            if not math.isfinite(area) or area < 0.1:
+                raise ValueError
+        except (KeyError, ValueError, TypeError, AttributeError, IndexError, shapely.errors.GEOSException):
+            raise HTTPException(400, f"第 {index} 个屋顶边界无效，请检查顶点交叉或是否在圈选范围内") from None
+        ids.add(roof_id)
+        source = props.get("source")
+        if source not in ("manual", "edited"):
+            source = "model"
+        score = props.get("score")
+        score = score if source == "model" and type(score) in (float, int) and 0 <= score <= 1 else None
+        features.append({"type": "Feature", "geometry": mapping(clipped), "properties": {
+            "id": roof_id, "area": round(area, 1), "height": None, "score": score, "source": source,
+        }})
+        geometries.append(clipped)
+    result = _roof_result(roofs.area_m2(selection), features, roofs.area_m2(unary_union(geometries)))
+    result["roof_detection"]["manually_reviewed"] = True
     return result
 
 
 @app.get("/api/site/buildings")
 def buildings(polygon: str = Query(...), limit: int = 2000):
-    geojson, _ = _geometry(json.loads(polygon))
+    try:
+        selection = json.loads(polygon)
+    except ValueError as error:
+        raise HTTPException(400, "圈选边界格式无效") from error
     limit = max(1, min(limit, MAX_FEATURES))
-    with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(FEATURES_SQL, {"geojson": json.dumps(geojson), "limit": limit})
-        feats = [{
-            "type": "Feature",
-            "geometry": json.loads(gj),
-            "properties": {"id": bid, "height": h, "area": a},
-        } for bid, h, a, gj in cur.fetchall()]
-    return {"type": "FeatureCollection", "features": feats}
+    _, features, _ = _detect_roofs(selection)
+    return {"type": "FeatureCollection", "features": features[:limit]}
 
 
 @app.get("/api/geo/china")
