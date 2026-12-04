@@ -1,0 +1,19 @@
+{
+  "type": "Feature",
+  "properties": {
+    "name": "Hangzhou roof segmentation trial",
+    "source_image": "274a6f5c53dd043b500358fccec03145.jpg",
+    "source_tile_zoom": 18,
+    "source_acquired_at": null
+  },
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [[
+      [120.2903217, 30.2436985],
+      [120.2958095, 30.2436906],
+      [120.2958091, 30.2484357],
+      [120.2903213, 30.2484437],
+      [120.2903217, 30.2436985]
+    ]]
+  }
+}

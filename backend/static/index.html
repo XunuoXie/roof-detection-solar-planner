@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no" />
+  <meta name="theme-color" content="#0f7b5f" />
+  <title>碳减排规划 · 街区碳账本</title>
+  <link rel="stylesheet" href="/vendor/leaflet.css" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="map"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <div>
+        <h1>街区碳账本</h1>
+        <p>圈一块地，算出它的减碳潜力</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="btn-map-search" class="mini-btn" aria-controls="map-search" aria-expanded="false" hidden>搜索</button>
+      <button id="btn-history" class="mini-btn">历史</button>
+      <button id="btn-china" class="mini-btn">全国</button>
+      <button id="btn-locate" class="mini-btn">杭州</button>
+    </div>
+  </header>
+
+  <section class="map-search" id="map-search" aria-label="地图搜索" hidden>
+    <form id="map-search-form" role="search">
+      <select id="map-search-mode" aria-label="搜索类型">
+        <option value="place">地点</option>
+        <option value="district">区划</option>
+      </select>
+      <input id="map-search-query" type="search" aria-label="搜索关键词" placeholder="园区、地名或地址"
+             autocomplete="off" maxlength="80" required />
+      <button class="mini-btn" type="submit">查找</button>
+    </form>
+    <p id="map-search-status" role="status" hidden></p>
+    <ul id="map-search-results" hidden></ul>
+    <button id="map-search-clear" class="mini-btn" type="button" hidden>清除地图标记</button>
+  </section>
+
+  <!-- 历史画区域记录 -->
+  <div class="history" id="history" hidden>
+    <div class="history-head">
+      <span>画区域记录</span>
+      <button class="mini-btn" id="history-close">收起</button>
+    </div>
+    <div class="history-list" id="history-list"></div>
+    <p class="history-empty" id="history-empty">还没有记录，画一个区域试试。</p>
+  </div>
+
+  <div class="scale-hint" id="scale-hint">
+    <span id="scale-text">正在定位…</span>
+  </div>
+
+  <div class="draw-hint" id="draw-hint" hidden>
+    <span id="hint-text">点击地图添加顶点</span>
+  </div>
+
+  <div class="draw-actions">
+    <button id="btn-draw" class="pill primary">画区域</button>
+    <button id="btn-demo" class="pill">示例区域</button>
+    <button id="btn-finish" class="pill accent" hidden>完成分析</button>
+    <button id="btn-cancel" class="pill ghost" hidden>取消</button>
+  </div>
+
+  <section class="sheet" id="sheet">
+    <div class="sheet-bar">
+      <div class="handle" id="sheet-handle"><span></span></div>
+      <button class="sheet-close" id="sheet-close" title="收起面板" aria-label="收起面板">×</button>
+    </div>
+    <div class="sheet-body" id="sheet-body">
+      <div class="empty">
+        <h2>开始一次测算</h2>
+        <p>在地图上圈出园区或街区，查看屋顶光伏面积、组件排布与发电估算。</p>
+        <ul class="facts">
+          <li><b>2,403,467</b> 栋杭州建筑已入库</li>
+          <li><b>WGS-84</b> 轮廓 · 面积自动计算</li>
+          <li><b>Qwen-VL</b> 卫星影像校核（可选）</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 单栋屋顶锁定卡片 -->
+  <div class="roof-card" id="roof-card" hidden></div>
+
+  <!-- 面板收起后的重新打开入口 -->
+  <button id="btn-reopen" class="pill float" hidden>查看结果</button>
+
+  <div class="loading" id="loading" hidden>
+    <div class="spinner"></div>
+    <p id="loading-text">正在分析…</p>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="/vendor/leaflet.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
