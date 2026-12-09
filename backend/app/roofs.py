@@ -25,6 +25,8 @@ ZOOM = 18
 MAX_TILES = 36
 MAX_SIDE = 8
 MIN_ROOF_M2 = 20
+# 两栋识别结果只要有实际重叠就融合；1% 只是忽略贴边的一两个像素。
+MERGE_OVERLAP = 0.01
 RUNNER = Path(__file__).resolve().parents[2] / "models" / "roof_inference.py"
 MODEL_SLOT = BoundedSemaphore()
 
@@ -99,8 +101,34 @@ def area_m2(geometry):
                for part in polygons(geometry))
 
 
+def merge_overlaps(entries, threshold=MERGE_OVERLAP):
+    """把交叠比例超过阈值的屋顶融合成一个。
+
+    entries: [(geometry, area_m2, score), ...]，按 score 从高到低传入。
+    返回同样结构的列表；交叠的两个合并为并集，面积按并集重算。
+    """
+    merged = []
+    for geometry, area, score in entries:
+        target = None
+        for index, (other, other_area, other_score) in enumerate(merged):
+            if not geometry.intersects(other):
+                continue
+            overlap = geometry.intersection(other).area
+            smaller = min(geometry.area, other.area)
+            if smaller > 0 and overlap > threshold * smaller:
+                target = index
+                break
+        if target is None:
+            merged.append((geometry, area, score))
+        else:
+            other, _, other_score = merged[target]
+            combined = unary_union([other, geometry])
+            merged[target] = (combined, area_m2(combined), max(score, other_score))
+    return merged
+
+
 def _features(instances, selection, origin):
-    accepted = []
+    candidates = []
     for item in sorted(instances, key=lambda item: item["score"], reverse=True):
         parts = [make_valid(Polygon([_pixel_to_wgs(*origin, *point) for point in ring]))
                     for ring in item["rings"]]
@@ -109,11 +137,9 @@ def _features(instances, selection, origin):
         area = area_m2(clipped)
         if area < MIN_ROOF_M2:
             continue
-        # Suppress duplicate instances from overlapping inference patches.
-        if any(clipped.intersection(other).area > 0.55 * min(clipped.area, other.area)
-               for other, _, _ in accepted):
-            continue
-        accepted.append((clipped, area, item["score"]))
+        candidates.append((clipped, area, item["score"]))
+    # 重叠的检测（同一屋顶跨推理块重复、或模型把一栋拆成几块）融合为一栋。
+    accepted = merge_overlaps(candidates)
     features = [{"type": "Feature", "geometry": mapping(geometry), "properties": {
         "id": index, "area": round(area, 1), "height": None, "score": round(score, 3),
     }} for index, (geometry, area, score) in enumerate(accepted, 1)]

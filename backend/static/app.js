@@ -79,14 +79,15 @@ async function loadAdmin() {
   try {
     const data = await (await fetch(API + "/api/geo/china")).json();
     admin.provFeatures = data.features;
+    // smoothFactor 调低，避免 Leaflet 在显示时再次抽稀，把更细的顶点削掉
     admin.outline = L.geoJSON(
       { type: "Feature", geometry: data.outline },
       { style: { color: "#ffffff", weight: 2, opacity: 0.9, fill: false },
-        interactive: false });
+        smoothFactor: 0.3, interactive: false });
     admin.provinces = L.geoJSON(
       { type: "FeatureCollection", features: data.features },
-      { style: { color: "#ffffff", weight: 0.9, opacity: 0.5, fill: false },
-        interactive: false });
+      { style: { color: "#ffffff", weight: 1, opacity: 0.55, fill: false },
+        smoothFactor: 0.3, interactive: false });
     admin.labels = L.layerGroup(data.features.map((f) => {
       const [lng, lat] = f.properties.label;
       const isMuni = ["110000", "120000", "310000", "500000",
@@ -316,13 +317,18 @@ const state = {
   buildingLayer: null,
   sitePolygonWgs: null,
   result: null,
-  vision: null,
+  params: { usable_ratio: 0.55, tilt: null, aspect: 0, pr: 0.78 },
 };
 
 const $ = (id) => document.getElementById(id);
 const SELECTION_STYLE = { color: "#fff", weight: 2, dashArray: "6 5", fill: false, interactive: false };
 const fmt = (n, d = 0) => (n === null || n === undefined || isNaN(n))
   ? "—" : Number(n).toLocaleString("zh-CN", { maximumFractionDigits: d });
+const escapeHtml = (value) => {
+  const node = document.createElement("span");
+  node.textContent = value ?? "";
+  return node.innerHTML;
+};
 
 /* ---------- 绘制 ---------- */
 function startDraw() {
@@ -337,6 +343,7 @@ function startDraw() {
   $("btn-draw").hidden = true;
   $("btn-demo").hidden = true;
   $("btn-add-roof").hidden = true;
+  $("btn-merge").hidden = true;
   $("btn-finish").hidden = false;
   $("btn-cancel").hidden = false;
   $("draw-hint").hidden = false;
@@ -409,13 +416,14 @@ async function finishDraw() {
 }
 
 async function runAnalyze() {
-  state.vision = null;
   state.result = null;
   $("btn-add-roof").hidden = true;
+  $("btn-merge").hidden = true;
   showLoading("正在识别卫星影像中的屋顶…");
   try {
     const body = {
       polygon: { type: "Polygon", coordinates: [state.sitePolygonWgs] },
+      params: state.params,
       with_features: true,
     };
     const r = await fetch(API + "/api/site/analyze", {
@@ -456,9 +464,11 @@ function drawBuildings(fc) {
     const poly = L.polygon(parts.map((part) => part.map(wgsRingToGcj)), {
       color, weight: 2, fillColor: color, fillOpacity: 0.42,
     });
+    poly._baseStyle = { color, fillColor: color };
     poly.on("click", (e) => {
       if (roofEdit) return;
       L.DomEvent.stopPropagation(e);
+      if (merge.active) { toggleMergePick(poly, f); return; }
       selectBuilding(poly, f);
     });
     layer.addLayer(poly);
@@ -613,10 +623,83 @@ function selectBuilding(poly, f) {
 /* ---------- 屋顶校正 ---------- */
 let roofEdit = null;
 
+/* ---------- 手动合并屋顶 ---------- */
+const merge = { active: false, picked: [] };
+
+function startMergeMode() {
+  if (roofEdit || !state.result?.features || state.result.features_truncated) return;
+  if (state.result.features.features.length < 2) return;
+  merge.active = true;
+  merge.picked = [];
+  clearRoof();
+  toggleHistory(false);
+  toggleMapSearch(false);
+  hideSheet();
+  $("merge-bar").hidden = false;
+  document.body.classList.add("roof-merging");
+  updateMergeBar();
+}
+
+function finishMergeMode() {
+  merge.picked.forEach(({ poly }) => poly.setStyle(poly._baseStyle || {}));
+  merge.active = false;
+  merge.picked = [];
+  document.body.classList.remove("roof-merging");
+  $("merge-bar").hidden = true;
+}
+
+function updateMergeBar() {
+  const count = merge.picked.length;
+  $("merge-label").textContent = count === 0 ? "点选两个需要合并的屋顶"
+    : count === 1 ? "再点一栋屋顶（1/2）" : "已选 2 栋，确认合并";
+  $("merge-apply").disabled = count !== 2;
+}
+
+function toggleMergePick(poly, feature) {
+  const index = merge.picked.findIndex((item) => item.feature === feature);
+  if (index >= 0) {
+    merge.picked.splice(index, 1);
+    poly.setStyle(poly._baseStyle || {});
+  } else {
+    if (merge.picked.length >= 2) return;
+    merge.picked.push({ poly, feature });
+    poly.setStyle({ color: "#2563eb", fillColor: "#2563eb", weight: 4, fillOpacity: 0.6 });
+  }
+  updateMergeBar();
+}
+
+async function applyMerge() {
+  if (merge.picked.length !== 2) return;
+  const [a, b] = merge.picked.map((item) => item.feature);
+  showLoading("正在合并屋顶…");
+  try {
+    const response = await fetch(API + "/api/site/roof-merge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        polygon: { type: "Polygon", coordinates: [state.sitePolygonWgs] },
+        features: [a, b],
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || "合并失败");
+    const rest = state.result.features.features.filter((f) => f !== a && f !== b);
+    finishMergeMode();
+    hideLoading();
+    await saveRoofFeatures([...rest, data.feature]);
+    toast("两栋屋顶已合并");
+  } catch (e) {
+    hideLoading();
+    toast(e.message || "合并失败");
+  }
+}
+
 function displayRoofResult() {
   drawBuildings(state.result.features);
   renderResult();
   $("btn-add-roof").hidden = Boolean(state.result.features_truncated);
+  $("btn-merge").hidden = Boolean(state.result.features_truncated)
+    || state.result.features.features.length < 2;
 }
 
 function startRoofEdit(feature = null, polygon = null) {
@@ -686,7 +769,11 @@ async function saveRoofFeatures(features) {
     const response = await fetch(API + "/api/site/roof-edits", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ polygon: { type: "Polygon", coordinates: [state.sitePolygonWgs] }, features }),
+      body: JSON.stringify({
+        polygon: { type: "Polygon", coordinates: [state.sitePolygonWgs] },
+        params: state.params,
+        features,
+      }),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || "保存失败");
@@ -724,12 +811,12 @@ function saveRoofDraft() {
 /* ---------- 结果面板 ---------- */
 function renderResult() {
   const d = state.result;
-  const b = d.buildings, s = d.solar, t = d.totals;
-  const visionBtn = state.vision
-    ? `<button class="pill" id="btn-vision" disabled>影像已校核</button>`
-    : state.visionAvailable === false
-      ? `<button class="pill" disabled title="需配置 DASHSCOPE_API_KEY">影像校核未配置</button>`
-      : `<button class="pill" id="btn-vision">卫星影像校核</button>`;
+  const b = d.buildings, s = d.solar, t = d.totals, r = d.report;
+  const param = state.params;
+  const src = d.resource;
+  const opts = (pairs, current) => pairs.map(([value, label]) =>
+    `<option value="${value}"${String(value) === String(current) ? " selected" : ""}>${label}</option>`
+  ).join("");
 
   $("sheet-body").innerHTML = `
     <div class="site-head">
@@ -770,7 +857,47 @@ function renderResult() {
         <div class="k">年收益</div>
         <div class="v">${fmt(t.annual_saving_wan, 1)} <small>万元</small></div>
       </div>
+      <div class="stat">
+        <div class="k">施工周期</div>
+        <div class="v">${r ? fmt(r.construction.total_months, 1) : "—"} <small>个月</small></div>
+      </div>
+      <div class="stat">
+        <div class="k">${r ? r.lifetime_years : 25} 年累计减碳</div>
+        <div class="v">${r ? fmt(r.lifetime_co2_t) : "—"} <small>吨</small></div>
+      </div>
     </div>
+
+    <div class="section-title">测算参数</div>
+    <div class="params">
+      <label><span>屋面可用率</span><select id="p-usable">
+        ${opts([[0.4, "40%"], [0.5, "50%"], [0.55, "55% 默认"], [0.6, "60%"], [0.7, "70%"], [0.8, "80%"]], param.usable_ratio)}
+      </select></label>
+      <label><span>屋面朝向</span><select id="p-aspect">
+        ${opts([[-90, "正东"], [-45, "东南"], [0, "正南"], [45, "西南"], [90, "正西"]], param.aspect)}
+      </select></label>
+      <label><span>组件倾角</span><select id="p-tilt">
+        ${opts([["auto", "自动最佳"], [0, "0° 平铺"], [5, "5°"], [10, "10°"], [15, "15°"], [20, "20°"], [25, "25°"], [30, "30°"]], param.tilt ?? "auto")}
+      </select></label>
+      <label><span>系统效率</span><select id="p-pr">
+        ${opts([[0.7, "70%"], [0.75, "75%"], [0.78, "78% 默认"], [0.8, "80%"], [0.85, "85%"]], param.pr)}
+      </select></label>
+    </div>
+    ${src ? `<p class="vision-note">本地年水平辐照 ${fmt(src.ghi_annual)} kWh/m²（${escapeHtml(src.source)}），
+      按 ${src.tilt}° 倾角、${fmt(src.pr * 100)}% 系统效率，预计 ${fmt(src.yield_kwh_per_kwp)} kWh/kWp·年。</p>` : ""}
+
+    ${r ? `
+    <div class="section-title">综合结论</div>
+    <div class="summary-card">${escapeHtml(r.summary)}</div>
+    <div class="benefit-rows">
+      <div class="row"><span>${r.lifetime_years} 年累计发电</span><b>${fmt(r.lifetime_kwh / 10000, 1)} 万 kWh</b></div>
+      <div class="row"><span>${r.lifetime_years} 年累计收益</span><b>${fmt(r.economics.lifetime_revenue_wan, 1)} 万元</b></div>
+      <div class="row"><span>扣除投资后净收益</span><b>${fmt(r.economics.lifetime_net_wan, 1)} 万元</b></div>
+      <div class="row"><span>替代标准煤</span><b>${fmt(r.coal_saved_t, 1)} 吨/年</b></div>
+      <div class="row"><span>等效植树（年固碳）</span><b>${fmt(r.trees_equiv)} 棵</b></div>
+    </div>
+    <button class="pill wide" id="btn-report">导出测算报告</button>` : ""}
+
+    ${r ? chartBlock(r, d) : ""}
 
     <div class="section-title">光伏方案 <span>${t.payback_years ? "回收期 " + t.payback_years + " 年" : ""}</span></div>
     <div class="plan">
@@ -798,65 +925,407 @@ function renderResult() {
       <span><i style="background:#2563eb"></i>点击后锁定并排板</span>
     </div>
 
-    <div class="section-title">影像校核 ${visionBtn}</div>
-    <div id="vision-panel">${state.vision && state.vision.available ? visionHtml(state.vision) : `
-      <div class="vision-box">
-        <p class="vision-note">卫星影像校核可补充屋面类型、可见遮挡和初步选址建议。</p>
-      </div>`}</div>
-
     <p class="vision-note">模型假设：${fmt(d.assumptions.pv_yield_kwh_per_kwp)} kWh/kWp·年，
       电网排放因子 ${d.assumptions.co2_factor} kgCO₂/kWh。
       供规划参考，实施前需做结构复核与现场踏勘。</p>
   `;
 
-  const vb = $("btn-vision");
-  if (vb) vb.onclick = runVision;
-  if (state.vision && state.vision.available) {
-    const img = $("vision-panel").querySelector("img");
-    if (img) img.src = state.vision.image_url;
-  }
+  const bindParam = (id, key, parse) => {
+    const el = $(id);
+    if (!el) return;
+    el.onchange = () => {
+      state.params = { ...state.params, [key]: parse(el.value) };
+      recalcWithParams();
+    };
+  };
+  bindParam("p-usable", "usable_ratio", Number);
+  bindParam("p-aspect", "aspect", Number);
+  bindParam("p-tilt", "tilt", (value) => (value === "auto" ? null : Number(value)));
+  bindParam("p-pr", "pr", Number);
+
+  const rb = $("btn-report");
+  if (rb) rb.onclick = exportReport;
+  bindCashflow($("viz-cash"), d.report);
+  bindHistogram($("viz-hist"));
 }
 
-function visionHtml(v) {
-  const escape = (value) => {
-    const text = document.createElement("span");
-    text.textContent = value ?? "";
-    return text.innerHTML;
-  };
+function recalcWithParams() {
+  if (!state.result?.features || state.result.features_truncated) {
+    toast("当前结果不支持参数调整");
+    return;
+  }
+  saveRoofFeatures(state.result.features.features, false);
+}
+
+/* ---------- 结果图表 ---------- */
+const VIZ = {
+  w: 336, h: 152,
+  pad: { l: 42, r: 14, t: 16, b: 22 },
+  green: "#0f7b5f", track: "#d9e9e3",
+  grid: "#e7e7e7", axis: "#c2c2c2",
+  ink: "#191919", muted: "#666666",
+  surface: "#ffffff",
+};
+
+const compact = (value) => Math.abs(value) >= 10000
+  ? `${(value / 10000).toLocaleString("zh-CN", { maximumFractionDigits: 1 })} 万`
+  : Number(value).toLocaleString("zh-CN", { maximumFractionDigits: 0 });
+
+function cashflowChart(r) {
+  const flow = r?.economics?.cashflow || [];
+  if (flow.length < 2) return "";
+  const { w, h, pad } = VIZ;
+  const plotW = w - pad.l - pad.r;
+  const plotH = h - pad.t - pad.b;
+  const last = flow[flow.length - 1].year;
+  const values = flow.map((p) => p.cum_wan);
+  const lo = Math.min(0, ...values);
+  const hi = Math.max(0, ...values);
+  const span = hi - lo || 1;
+  const X = (year) => pad.l + (year / last) * plotW;
+  const Y = (value) => pad.t + plotH - ((value - lo) / span) * plotH;
+  const path = flow.map((p) => `${X(p.year).toFixed(1)},${Y(p.cum_wan).toFixed(1)}`).join(" L");
+  const zeroY = Y(0).toFixed(1);
+  const back = flow.find((p) => p.cum_wan >= 0);
+
+  const yTicks = [hi, 0, lo].filter((v, i, arr) => arr.indexOf(v) === i);
+  const grid = yTicks.map((v) => `
+    <line x1="${pad.l}" y1="${Y(v).toFixed(1)}" x2="${w - pad.r}" y2="${Y(v).toFixed(1)}"
+          stroke="${v === 0 ? VIZ.axis : VIZ.grid}" stroke-width="1"/>
+    <text x="${pad.l - 6}" y="${(Y(v) + 3).toFixed(1)}" text-anchor="end"
+          font-size="9" fill="${VIZ.muted}">${compact(v)}</text>`).join("");
+
+  const xTicks = [0, 5, 10, 15, 20, last]
+    .filter((v, i, arr) => arr.indexOf(v) === i)
+    .map((v) => `<text x="${X(v).toFixed(1)}" y="${h - 6}" text-anchor="middle"
+                       font-size="9" fill="${VIZ.muted}">${v}</text>`).join("");
+
+  // 回本点按线性插值落在 0 线上，与文案的回本年限保持一致
+  let marker = "";
+  const payback = r?.economics?.payback_years;
+  if (payback != null) {
+    const cx = X(payback).toFixed(1);
+    const cy = Y(0).toFixed(1);
+    marker = `
+    <circle cx="${cx}" cy="${cy}" r="4"
+            fill="${VIZ.green}" stroke="${VIZ.surface}" stroke-width="2"/>
+    <text x="${cx}" y="${(Number(cy) - 10).toFixed(1)}"
+          text-anchor="middle" font-size="9" fill="${VIZ.muted}">回本 ${payback} 年</text>`;
+  }
+
   return `
-    <div class="vision-box">
-      <img alt="卫星影像" />
-      <div class="vision-rows">
-        <div class="row"><span>屋面构成</span><b>平顶 ${fmt(v.roofs?.flat_pct)}% · 坡顶 ${fmt(v.roofs?.pitched_pct)}%</b></div>
-        <div class="row"><span>光伏适宜比例</span><b>${fmt(v.roofs?.suitable_pct)}%</b></div>
-      </div>
-      <p class="vision-note">${escape(v.summary)}</p>
-      ${Array.isArray(v.constraints) && v.constraints.length ? `<p class="vision-note">限制因素：${escape(v.constraints.join("；"))}</p>` : ""}
+    <div class="viz" id="viz-cash">
+      <svg viewBox="0 0 ${w} ${h}" role="img"
+           aria-label="${r.lifetime_years} 年累计净收益曲线，回本约 ${r.economics.payback_years} 年">
+        ${grid}
+        <path d="M${X(0).toFixed(1)},${zeroY} L${path} L${X(last).toFixed(1)},${zeroY} Z"
+              fill="${VIZ.green}" fill-opacity="0.10"/>
+        <path d="M${path}" fill="none" stroke="${VIZ.green}" stroke-width="2"
+              stroke-linejoin="round" stroke-linecap="round"/>
+        ${marker}
+        <line id="viz-cross" x1="0" y1="${pad.t}" x2="0" y2="${pad.t + plotH}"
+              stroke="${VIZ.axis}" stroke-width="1" opacity="0"/>
+        ${xTicks}
+      </svg>
+      <div class="viz-tip" hidden></div>
     </div>`;
 }
 
-async function runVision() {
-  showLoading("正在读取卫星影像…");
-  try {
-    const r = await fetch(API + "/api/site/vision", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ polygon: { type: "Polygon", coordinates: [state.sitePolygonWgs] } }),
-    });
-    const data = await r.json();
-    if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
-    if (!data.available) {
-      toast(data.reason || "影像模型不可用");
-      $("vision-panel").textContent = data.reason || "影像模型不可用";
-      return;
-    }
-    state.vision = data;
-    renderResult();
-  } catch (e) {
-    toast(e.message || "影像分析失败");
-  } finally {
-    hideLoading();
+function bindCashflow(root, r) {
+  const flow = r?.economics?.cashflow || [];
+  if (!root || flow.length < 2) return;
+  const svg = root.querySelector("svg");
+  const cross = root.querySelector("#viz-cross");
+  const tip = root.querySelector(".viz-tip");
+  const { w, pad } = VIZ;
+  const plotW = w - pad.l - pad.r;
+  const last = flow[flow.length - 1].year;
+
+  const move = (event) => {
+    const box = svg.getBoundingClientRect();
+    const px = ((event.clientX - box.left) / box.width) * w;
+    const year = Math.max(0, Math.min(last, Math.round((px - pad.l) / plotW * last)));
+    const point = flow[year];
+    const cx = pad.l + (year / last) * plotW;
+    cross.setAttribute("x1", cx);
+    cross.setAttribute("x2", cx);
+    cross.setAttribute("opacity", "1");
+    tip.hidden = false;
+    const label = point.cum_wan >= 0 ? `+${compact(point.cum_wan)}` : compact(point.cum_wan);
+    tip.textContent = `第 ${year} 年 · ${label} 万元`;
+    const scale = box.width / w;
+    tip.style.left = `${Math.min(box.width - tip.offsetWidth - 4, Math.max(4, cx * scale - tip.offsetWidth / 2))}px`;
+    tip.style.top = "2px";
+  };
+  const leave = () => {
+    cross.setAttribute("opacity", "0");
+    tip.hidden = true;
+  };
+  svg.addEventListener("pointermove", move);
+  svg.addEventListener("pointerleave", leave);
+}
+
+function compositionChart(d) {
+  const total = d.buildings.footprint_m2 || 0;
+  const usable = Math.min(d.solar.usable_roof_m2 || 0, total);
+  if (!total) return "";
+  const rest = Math.max(0, total - usable);
+  const pct = (value) => (value / total) * 100;
+  return `
+    <div class="comp" role="img"
+         aria-label="可用屋面 ${fmt(usable)} 平方米，未利用 ${fmt(rest)} 平方米">
+      <span class="comp-part used" style="width:${pct(usable).toFixed(2)}%">
+        ${pct(usable) > 26 ? `<b>可用 ${fmt(usable)} m²</b>` : ""}
+      </span>
+      <span class="comp-part rest" style="width:${pct(rest).toFixed(2)}%"></span>
+    </div>
+    <div class="comp-legend">
+      <span><i class="dot used"></i>可用屋面 ${fmt(pct(usable), 1)}%</span>
+      <span><i class="dot rest"></i>未利用 ${fmt(pct(rest), 1)}%</span>
+      <span>合计 ${fmt(total)} m²</span>
+    </div>`;
+}
+
+function histogramChart(features) {
+  if (!features.length) return "";
+  const bins = [
+    { label: "<200", test: (a) => a < 200 },
+    { label: "200–500", test: (a) => a >= 200 && a < 500 },
+    { label: "500–1k", test: (a) => a >= 500 && a < 1000 },
+    { label: "1k–3k", test: (a) => a >= 1000 && a < 3000 },
+    { label: ">3k", test: (a) => a >= 3000 },
+  ];
+  const counts = bins.map((bin) =>
+    features.filter((f) => bin.test(f.properties.area || 0)).length);
+  const max = Math.max(1, ...counts);
+  const { w, h, pad } = VIZ;
+  const plotW = w - pad.l - pad.r;
+  const plotH = h - pad.t - pad.b;
+  const band = plotW / bins.length;
+  const barW = Math.min(24, band * 0.52);
+  const Y = (v) => pad.t + plotH - (v / max) * plotH;
+
+  const bar = (x, y, bw, bh) => {
+    const r = Math.min(4, bh, bw / 2);
+    return `M${x},${pad.t + plotH} L${x},${y + r} Q${x},${y} ${x + r},${y}
+            L${x + bw - r},${y} Q${x + bw},${y} ${x + bw},${y + r}
+            L${x + bw},${pad.t + plotH} Z`;
+  };
+
+  const bars = bins.map((bin, i) => {
+    const count = counts[i];
+    const x = pad.l + band * i + (band - barW) / 2;
+    const y = Y(count);
+    const height = pad.t + plotH - y;
+    const tallest = count === max && count > 0;
+    return `
+      <path d="${bar(x, y, barW, height)}" fill="${VIZ.green}" class="viz-bar"
+            data-label="${bin.label}" data-count="${count}" data-x="${x + barW / 2}"/>
+      ${tallest ? `<text x="${(x + barW / 2).toFixed(1)}" y="${(y - 5).toFixed(1)}"
+                        text-anchor="middle" font-size="9" fill="${VIZ.ink}">${count}</text>` : ""}
+      <text x="${(x + barW / 2).toFixed(1)}" y="${h - 6}" text-anchor="middle"
+            font-size="9" fill="${VIZ.muted}">${bin.label}</text>`;
+  }).join("");
+
+  return `
+    <div class="viz" id="viz-hist">
+      <svg viewBox="0 0 ${w} ${h}" role="img"
+           aria-label="屋顶按面积分档的栋数分布">
+        <line x1="${pad.l}" y1="${pad.t + plotH}" x2="${w - pad.r}" y2="${pad.t + plotH}"
+              stroke="${VIZ.axis}" stroke-width="1"/>
+        ${bars}
+      </svg>
+      <div class="viz-tip" hidden></div>
+    </div>`;
+}
+
+function bindHistogram(root) {
+  if (!root) return;
+  const tip = root.querySelector(".viz-tip");
+  root.querySelectorAll(".viz-bar").forEach((bar) => {
+    const show = () => {
+      tip.hidden = false;
+      tip.textContent = `${bar.dataset.label} m² · ${bar.dataset.count} 栋`;
+      tip.style.left = `${Number(bar.dataset.x) / VIZ.w * 100}%`;
+      tip.style.top = "0px";
+      tip.style.transform = "translateX(-50%)";
+      bar.setAttribute("fill-opacity", "0.82");
+    };
+    const hide = () => {
+      tip.hidden = true;
+      bar.removeAttribute("fill-opacity");
+    };
+    bar.addEventListener("pointerenter", show);
+    bar.addEventListener("pointerleave", hide);
+  });
+}
+
+function roofTable(features, limit = 12) {
+  if (!features.length) return "";
+  const rows = [...features]
+    .sort((a, b) => (b.properties.area || 0) - (a.properties.area || 0))
+    .slice(0, limit);
+  const source = (value) => value === "manual" ? "补画"
+    : value === "edited" ? "校正" : "模型";
+  return `
+    <table class="roof-table">
+      <thead><tr><th>#</th><th>面积 m²</th><th>来源</th></tr></thead>
+      <tbody>
+        ${rows.map((f) => `<tr>
+          <td>${f.properties.id}</td>
+          <td>${fmt(f.properties.area, 1)}</td>
+          <td>${source(f.properties.source)}</td>
+        </tr>`).join("")}
+      </tbody>
+    </table>
+    <p class="viz-note">按面积取前 ${rows.length} 栋，共 ${features.length} 栋。</p>`;
+}
+
+function chartBlock(r, d) {
+  const features = d.features?.features || [];
+  const cash = cashflowChart(r);
+  return `
+    ${cash ? `<div class="section-title">效益曲线 <span>累计净收益 / 万元</span></div>${cash}` : ""}
+    <div class="section-title">屋面构成 <span>可用 / 未利用</span></div>
+    ${compositionChart(d)}
+    <div class="section-title">屋顶面积分布 <span>${d.buildings.count} 栋</span></div>
+    ${histogramChart(features)}
+    <div class="section-title">屋顶明细 <span>按面积排序</span></div>
+    ${roofTable(features)}`;
+}
+
+function exportReport() {
+  const d = state.result;
+  if (!d || !d.report) return;
+  const b = d.buildings, s = d.solar, t = d.totals, r = d.report;
+  const features = d.features?.features || [];
+  const ring = state.sitePolygonWgs || [];
+  const center = ring.length
+    ? ring.reduce((acc, p) => [acc[0] + p[0] / ring.length, acc[1] + p[1] / ring.length], [0, 0])
+    : null;
+  const where = center ? `${center[0].toFixed(5)}, ${center[1].toFixed(5)}` : "—";
+  const kpis = [
+    ["年减碳量", fmt(t.co2_t_year, 1), "吨 CO₂"],
+    ["光伏装机", fmt(s.capacity_kwp), "kWp"],
+    ["年发电量", fmt(s.annual_kwh / 10000, 1), "万 kWh"],
+    ["回收期", t.payback_years ? fmt(t.payback_years, 1) : "—", "年"],
+  ];
+  const rows = [
+    ["位置（WGS-84 中心）", where],
+    ["圈选面积", `${fmt(d.site.area_ha, 2)} 公顷`],
+    ["识别建筑", `${fmt(b.count)} 栋`],
+    ["屋面投影", `${fmt(b.footprint_m2)} m²`],
+    ["可用屋面", `${fmt(s.usable_roof_m2)} m²`],
+    ["光伏装机", `${fmt(s.capacity_kwp)} kWp`],
+    ["年发电量", `${fmt(s.annual_kwh)} kWh`],
+    [`${r.lifetime_years} 年累计发电`, `${fmt(r.lifetime_kwh)} kWh`],
+    ["年减碳量", `${fmt(t.co2_t_year, 1)} 吨 CO₂`],
+    [`${r.lifetime_years} 年累计减碳`, `${fmt(r.lifetime_co2_t)} 吨 CO₂`],
+    ["替代标准煤", `${fmt(r.coal_saved_t, 1)} 吨/年`],
+    ["等效植树", `${fmt(r.trees_equiv)} 棵（按年固碳量）`],
+    ["总投资", `${fmt(t.invest_wan, 1)} 万元`],
+    ["年收益", `${fmt(t.annual_saving_wan, 1)} 万元`],
+    ["回收期", t.payback_years ? `${t.payback_years} 年` : "—"],
+    [`${r.lifetime_years} 年累计收益`, `${fmt(r.economics.lifetime_revenue_wan, 1)} 万元`],
+    ["扣除投资后净收益", `${fmt(r.economics.lifetime_net_wan, 1)} 万元`],
+    ["施工周期", `约 ${fmt(r.construction.total_months, 1)} 个月（前期 ${r.construction.prep_weeks} 周 + 施工 ${r.construction.build_weeks} 周 + 并网 ${r.construction.grid_weeks} 周）`],
+  ];
+  const rowsHtml = rows
+    .map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v)}</td></tr>`)
+    .join("");
+  const kpiHtml = kpis.map(([k, v, u]) => `
+    <div class="kpi"><div class="k">${escapeHtml(k)}</div>
+      <div class="v">${escapeHtml(v)}<span class="u">${escapeHtml(u)}</span></div></div>`).join("");
+  const cash = cashflowChart(r);
+  const html = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>屋顶光伏测算报告</title>
+<style>
+  :root { --green:#0f7b5f; --ink:#16211d; --muted:#6b7a74; --line:#e3eae6; --soft:#eef6f2; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "PingFang SC", "Noto Sans SC", sans-serif;
+         color: var(--ink); max-width: 780px; margin: 36px auto; padding: 0 24px; line-height: 1.65; }
+  header { border-bottom: 2px solid var(--green); padding-bottom: 12px; margin-bottom: 18px; }
+  h1 { font-size: 24px; margin: 0 0 6px; letter-spacing: -.2px; }
+  .meta { color: var(--muted); font-size: 12px; margin: 0; }
+  h2 { font-size: 14px; color: var(--green); margin: 26px 0 10px; letter-spacing: .3px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 16px 0 4px; }
+  .kpi { background: var(--soft); border-radius: 12px; padding: 12px 14px; }
+  .kpi .k { font-size: 11px; color: var(--muted); }
+  .kpi .v { font-size: 21px; font-weight: 700; margin-top: 2px; letter-spacing: -.3px; }
+  .kpi .u { font-size: 11px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+  .summary { background: var(--soft); border-radius: 12px; padding: 14px 16px; font-size: 13px; }
+  .viz { position: relative; max-width: 560px; }
+  .viz svg { width: 100%; height: auto; display: block; }
+  .viz-tip { display: none; }
+  .comp { display: flex; gap: 2px; height: 28px; max-width: 560px; margin: 4px 0 8px; }
+  .comp-part { display: grid; place-items: center; border-radius: 4px; font-size: 11px; color: #fff; }
+  .comp-part.used { background: var(--green); }
+  .comp-part.rest { background: #d9e9e3; }
+  .comp-legend { display: flex; gap: 14px; font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+  .comp-legend .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+                      margin-right: 4px; vertical-align: 1px; }
+  .comp-legend .dot.used { background: var(--green); }
+  .comp-legend .dot.rest { background: #d9e9e3; }
+  .roof-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .roof-table th { text-align: left; font-weight: 500; font-size: 11px; color: var(--muted);
+                   padding: 6px 0; border-bottom: 1px solid var(--line); }
+  .roof-table td { padding: 6px 0; border-bottom: 1px solid var(--line);
+                   font-variant-numeric: tabular-nums; }
+  .roof-table th:nth-child(n+2), .roof-table td:nth-child(n+2) { text-align: right; }
+  .viz-note { font-size: 11px; color: var(--muted); margin: 6px 0 0; }
+  table.metrics { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.metrics th { text-align: left; color: var(--muted); font-weight: 500;
+                     padding: 8px 10px; border-bottom: 1px solid var(--line); width: 44%; }
+  table.metrics td { text-align: right; font-weight: 600; padding: 8px 10px;
+                     border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+  ul { font-size: 12px; color: var(--muted); padding-left: 18px; }
+  button { margin-top: 28px; padding: 10px 18px; border: 0; border-radius: 999px;
+           background: var(--green); color: #fff; font-size: 14px; cursor: pointer; }
+  @media print {
+    @page { size: A4; margin: 14mm; }
+    body { margin: 0; max-width: none; padding: 0; }
+    button { display: none; }
+    h2 { break-after: avoid; }
+    .viz, .comp, .roof-table, table.metrics, .summary { break-inside: avoid; }
   }
+</style></head>
+<body>
+  <header>
+    <h1>屋顶光伏测算报告</h1>
+    <p class="meta">生成时间 ${escapeHtml(new Date().toLocaleString("zh-CN"))} ·
+      位置 ${escapeHtml(where)} · 圈选 ${fmt(d.site.area_ha, 2)} 公顷 ·
+      识别模型 BONAI / LOFT</p>
+  </header>
+
+  <section class="kpis">${kpiHtml}</section>
+
+  <h2>综合结论</h2>
+  <div class="summary">${escapeHtml(r.summary)}</div>
+
+  ${cash ? `<h2>效益曲线</h2>${cash}` : ""}
+
+  ${features.length ? `<h2>屋面构成</h2>${compositionChart(d)}` : ""}
+
+  ${features.length ? `<h2>屋顶面积分布</h2>${histogramChart(features)}` : ""}
+
+  ${features.length ? `<h2>屋顶明细</h2>${roofTable(features, 20)}` : ""}
+
+  <h2>关键指标</h2>
+  <table class="metrics">${rowsHtml}</table>
+
+  <h2>测算假设</h2>
+  <ul>
+    <li>组件功率密度 0.20 kWp/m²，等效满发 ${fmt(d.assumptions.pv_yield_kwh_per_kwp)} kWh/kWp·年</li>
+    <li>电网排放因子 ${d.assumptions.co2_factor} kgCO₂/kWh，组件寿命 ${r.lifetime_years} 年、年衰减 0.5%</li>
+    <li>投资按 3.2 元/Wp，电价按 0.55 元/kWh 估算</li>
+    <li>屋面可利用率为工程经验值；屋顶面积由卫星影像识别，实施前需结构复核与现场踏勘</li>
+  </ul>
+  <button onclick="window.print()">打印 / 保存为 PDF</button>
+</body></html>`;
+  const url = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+  const win = window.open(url, "_blank");
+  if (!win) toast("浏览器拦截了新窗口，请允许弹窗后重试");
 }
 
 /* ---------- 示例区域 ---------- */
@@ -983,7 +1452,6 @@ async function restoreHistory(id) {
   if (!rec || !rec.ring) return;
   toggleHistory(false);
   state.sitePolygonWgs = rec.ring;
-  state.vision = null;
   const gcj = rec.ring.map(([lng, lat]) => { const g = toGcj(lng, lat); return [g[1], g[0]]; });
   if (state.ringLayer) map.removeLayer(state.ringLayer);
   state.ringLayer = L.polygon(gcj, SELECTION_STYLE).addTo(map);
@@ -1155,6 +1623,9 @@ $("btn-cancel").onclick = cancelDraw;
 $("btn-finish").onclick = finishDraw;
 $("btn-demo").onclick = demoArea;
 $("btn-add-roof").onclick = () => startRoofEdit();
+$("btn-merge").onclick = startMergeMode;
+$("merge-cancel").onclick = finishMergeMode;
+$("merge-apply").onclick = applyMerge;
 $("roof-edit-save").onclick = saveRoofDraft;
 $("roof-edit-cancel").onclick = () => finishRoofEdit();
 $("roof-edit-undo").onclick = () => {
@@ -1162,6 +1633,78 @@ $("roof-edit-undo").onclick = () => {
   roofEdit.parts[0][0].pop();
   refreshRoofDraft();
 };
+/* ---------- 建筑矢量演示层（只做展示，不参与测算） ---------- */
+// 数据来自线下整理的城市建筑轮廓 shapefile，已按 WGS-84 导出并抽成 GeoJSON。
+// 这里只覆盖两个片区，用于对比模型识别与人工矢量数据的差别。
+const VECTOR_BOXES = [
+  [120.1350, 30.2600, 120.1900, 30.2900],  // 武林广场一带
+  [120.3061, 30.2078, 120.3723, 30.2591],  // 城东九堡一带
+];
+const VECTOR_VIEW = { center: [30.2741, 120.1614], zoom: 16 };
+const VECTOR_MIN_ZOOM = 13;
+const vectors = { layer: null, on: false, seen: false, count: 0, loading: false };
+
+function inVectorBoxes(latlng) {
+  const [lng, lat] = toWgs(latlng.lng, latlng.lat);
+  return VECTOR_BOXES.some(([w, s, e, n]) => lng > w && lng < e && lat > s && lat < n);
+}
+
+async function loadVectors() {
+  if (vectors.layer || vectors.loading) return;
+  vectors.loading = true;
+  const btn = $("btn-vectors");
+  btn.textContent = "载入中";
+  try {
+    const res = await fetch(API + "/data/buildings-demo.geojson");
+    if (!res.ok) throw new Error(res.status);
+    const data = await res.json();
+    vectors.count = data.features.length;
+    vectors.layer = L.geoJSON(data, {
+      renderer: L.canvas({ padding: 0.4 }),
+      interactive: false,
+      coordsToLatLng: (c) => {
+        const [lng, lat] = toGcj(c[0], c[1]);
+        return L.latLng(lat, lng);
+      },
+      style: {
+        color: "#5fe3b8", weight: 0.8, opacity: 0.7, fill: false,
+      },
+    });
+  } catch (e) {
+    toast("矢量图层加载失败");
+  } finally {
+    vectors.loading = false;
+    btn.textContent = "矢量";
+  }
+}
+
+function updateVectorVisibility() {
+  toggleLayer(vectors.layer, vectors.on && map.getZoom() >= VECTOR_MIN_ZOOM);
+}
+
+async function toggleVectors() {
+  if (vectors.on) {
+    vectors.on = false;
+    toggleLayer(vectors.layer, false);
+    $("btn-vectors").setAttribute("aria-pressed", "false");
+    return;
+  }
+  await loadVectors();
+  if (!vectors.layer) return;
+  vectors.on = true;
+  $("btn-vectors").setAttribute("aria-pressed", "true");
+  if (!inVectorBoxes(map.getCenter())) {
+    map.flyTo(VECTOR_VIEW.center, VECTOR_VIEW.zoom, { duration: 1.4 });
+  }
+  updateVectorVisibility();
+  if (map.getZoom() < VECTOR_MIN_ZOOM) {
+    toast(`矢量轮廓覆盖 ${vectors.count} 栋，放大到 ${VECTOR_MIN_ZOOM} 级以上可见`);
+  } else {
+    toast(`矢量轮廓 ${vectors.count} 栋（演示数据，不影响测算结果）`);
+  }
+}
+
+$("btn-vectors").onclick = toggleVectors;
 $("btn-locate").onclick = () => map.flyTo(CITY_VIEW.center, CITY_VIEW.zoom, { duration: 1.4 });
 $("btn-china").onclick = () => map.flyTo(CHINA_VIEW.center, CHINA_VIEW.zoom, { duration: 1.2 });
 $("sheet-handle").onclick = () => $("sheet").classList.toggle("expanded");
@@ -1171,7 +1714,7 @@ $("btn-history").onclick = () => { toggleMapSearch(false); toggleHistory(); };
 $("history-close").onclick = () => toggleHistory(false);
 $("history-list").onclick = onHistoryClick;
 
-map.on("zoomend", () => { updateAdminVisibility(); scheduleSub(); updateScaleHint(); });
+map.on("zoomend", () => { updateAdminVisibility(); updateVectorVisibility(); scheduleSub(); updateScaleHint(); });
 map.on("moveend", () => { scheduleSub(); updateScaleHint(); declutter(); });
 loadAdmin();
 updateScaleHint();
@@ -1179,7 +1722,6 @@ updateScaleHint();
 fetch(API + "/api/config")
   .then((r) => r.json())
   .then((c) => {
-    state.visionAvailable = c.visionAvailable;
     configureMapSearch(c.amapWebKey);
     const q = new URLSearchParams(location.search);
     // ?demo=1 直接跑示例，方便演示和自检

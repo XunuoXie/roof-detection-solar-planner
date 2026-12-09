@@ -21,3 +21,5 @@ ROOF_MODEL_CHECKPOINT = os.getenv("ROOF_MODEL_CHECKPOINT", str(
     BASE_DIR.parent / "models" / "BONAI-LOFT-ROA-F1Score-64.31.pth"))
 CACHE_DIR = BASE_DIR / "data" / "cache"
 STATIC_DIR = BASE_DIR / "static"
+# 行政区划线简化容差（度），约 55 m；市县一级首次请求时按此落盘
+GEO_SIMPLIFY = float(os.getenv("GEO_SIMPLIFY", "0.0005"))

@@ -1,0 +1,96 @@
+{
+ "bbox": [
+  120.342,
+  30.299,
+  120.349,
+  30.305
+ ],
+ "osm_total": 62358.890510385805,
+ "model_total": 89007.82524560191,
+ "rows": [
+  {
+   "osm_area": 492.0,
+   "coverage": 0.0,
+   "kind": "apartments",
+   "name": ""
+  },
+  {
+   "osm_area": 592.0,
+   "coverage": 0.092,
+   "kind": "apartments",
+   "name": ""
+  },
+  {
+   "osm_area": 592.2,
+   "coverage": 0.031,
+   "kind": "apartments",
+   "name": ""
+  },
+  {
+   "osm_area": 1122.7,
+   "coverage": 0.019,
+   "kind": "apartments",
+   "name": ""
+  },
+  {
+   "osm_area": 1307.2,
+   "coverage": 0.733,
+   "kind": "yes",
+   "name": ""
+  },
+  {
+   "osm_area": 1444.8,
+   "coverage": 0.839,
+   "kind": "yes",
+   "name": ""
+  },
+  {
+   "osm_area": 2333.6,
+   "coverage": 0.613,
+   "kind": "yes",
+   "name": ""
+  },
+  {
+   "osm_area": 2614.0,
+   "coverage": 0.679,
+   "kind": "yes",
+   "name": ""
+  },
+  {
+   "osm_area": 3415.3,
+   "coverage": 0.44,
+   "kind": "apartments",
+   "name": ""
+  },
+  {
+   "osm_area": 3519.7,
+   "coverage": 0.315,
+   "kind": "yes",
+   "name": ""
+  },
+  {
+   "osm_area": 4186.5,
+   "coverage": 0.852,
+   "kind": "yes",
+   "name": ""
+  },
+  {
+   "osm_area": 7448.3,
+   "coverage": 0.877,
+   "kind": "yes",
+   "name": ""
+  },
+  {
+   "osm_area": 10850.6,
+   "coverage": 0.002,
+   "kind": "yes",
+   "name": ""
+  },
+  {
+   "osm_area": 22439.8,
+   "coverage": 0.298,
+   "kind": "yes",
+   "name": ""
+  }
+ ]
+}

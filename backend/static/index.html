@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0f7b5f" />
   <title>碳减排规划 · 街区碳账本</title>
   <link rel="stylesheet" href="/vendor/leaflet.css" />
-  <link rel="stylesheet" href="/style.css?v=roof-edit-2" />
+  <link rel="stylesheet" href="/style.css?v=viz-1" />
 </head>
 <body>
   <div id="map"></div>
@@ -24,6 +24,8 @@
       <button id="btn-history" class="mini-btn">历史</button>
       <button id="btn-china" class="mini-btn">全国</button>
       <button id="btn-locate" class="mini-btn">杭州</button>
+      <button id="btn-vectors" class="mini-btn" aria-pressed="false"
+              title="叠加建筑矢量轮廓（演示数据）">矢量</button>
     </div>
   </header>
 
@@ -64,6 +66,7 @@
     <button id="btn-draw" class="pill primary">画区域</button>
     <button id="btn-demo" class="pill">示例区域</button>
     <button id="btn-add-roof" class="pill" hidden>补画屋顶</button>
+    <button id="btn-merge" class="pill" hidden>合并屋顶</button>
     <button id="btn-finish" class="pill accent" hidden>完成分析</button>
     <button id="btn-cancel" class="pill ghost" hidden>取消</button>
   </div>
@@ -77,6 +80,14 @@
     </div>
   </div>
 
+  <div class="roof-edit-bar" id="merge-bar" hidden>
+    <span id="merge-label" role="status">点选两个需要合并的屋顶</span>
+    <div class="roof-edit-actions">
+      <button id="merge-cancel" type="button" class="pill">取消</button>
+      <button id="merge-apply" type="button" class="pill primary" disabled>合并</button>
+    </div>
+  </div>
+
   <section class="sheet" id="sheet">
     <div class="sheet-bar">
       <div class="handle" id="sheet-handle"><span></span></div>
@@ -85,11 +96,25 @@
     <div class="sheet-body" id="sheet-body">
       <div class="empty">
         <h2>开始一次测算</h2>
-        <p>在地图上圈出园区或街区，查看屋顶光伏面积、组件排布与发电估算。</p>
-        <ul class="facts">
-          <li><b>BONAI / LOFT</b> 卫星影像屋顶识别</li>
-          <li><b>Qwen-VL</b> 卫星影像校核（可选）</li>
-        </ul>
+        <p>在地图上圈出厂房、园区或街区，识别屋顶轮廓，估算可用屋面、装机与发电量。</p>
+
+        <div class="tech">
+          <div class="tech-kicker">卫星影像屋顶识别</div>
+          <ul class="facts">
+            <li><b>BONAI / LOFT</b> 实例分割，逐栋提取屋面轮廓</li>
+            <li><b>18 级影像</b> 约 0.5 m/像素，直接在高德卫星瓦片上推理</li>
+            <li><b>球面面积</b> 按经纬度球面公式折算，不做平面近似</li>
+          </ul>
+          <p class="tech-ref">
+            算法参考：BONAI 建筑提取数据集与 LOFT 检测头，Wang et al.,
+            <i>IEEE TPAMI</i> 2022（arXiv:2204.13637）。
+          </p>
+          <p class="tech-note">
+            厂房、园区等规则屋面精度最高；体育场、异形或半透明屋面可能出现面积偏低。
+          </p>
+          <a class="tech-link" href="/3d-map.html">看三维城市 →</a>
+          <a class="tech-link sub" href="/3d.html">单块精细版</a>
+        </div>
       </div>
     </div>
   </section>
@@ -108,6 +133,6 @@
   <div class="toast" id="toast" hidden></div>
 
   <script src="/vendor/leaflet.js"></script>
-  <script src="/app.js?v=gongshu-start-1"></script>
+  <script src="/app.js?v=viz-1"></script>
 </body>
 </html>

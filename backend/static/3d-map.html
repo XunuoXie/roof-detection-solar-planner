@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no" />
+  <meta name="theme-color" content="#0d1512" />
+  <title>三维城市 · 街区碳账本</title>
+  <link rel="stylesheet" href="/vendor/maplibre-gl.css" />
+  <link rel="stylesheet" href="/3d.css" />
+</head>
+<body class="full">
+  <div id="map"></div>
+
+  <header class="top">
+    <div class="brand">
+      <span class="dot"></span>
+      <div>
+        <h1>三维城市 · 杭州</h1>
+        <p id="subtitle">正在载入建筑体量…</p>
+      </div>
+    </div>
+    <a class="back" href="/">返回测算</a>
+  </header>
+
+  <div class="legend" id="legend">
+    <div class="legend-title">建筑高度</div>
+    <div class="legend-row"><i style="background:#e8f4ee"></i><span>≤6 m</span></div>
+    <div class="legend-row"><i style="background:#b7dfd0"></i><span>7–12 m</span></div>
+    <div class="legend-row"><i style="background:#86c9b2"></i><span>13–18 m</span></div>
+    <div class="legend-row"><i style="background:#4fa98d"></i><span>19–36 m</span></div>
+    <div class="legend-row"><i style="background:#2c856b"></i><span>37–72 m</span></div>
+    <div class="legend-row"><i style="background:#f0a13c"></i><span>&gt;72 m</span></div>
+    <p class="legend-note">高度按楼层 × 3 m 估算 · © 高德地图</p>
+  </div>
+
+  <div class="controls">
+    <button id="btn-spin" type="button" class="pill on" aria-pressed="true">自动旋转</button>
+    <button id="btn-reset" type="button" class="pill">复位</button>
+  </div>
+
+  <p class="hint" id="hint">拖动旋转 · 滚轮缩放 · 右键拖动调整俯仰</p>
+
+  <div class="loading" id="loading">
+    <div class="spinner"></div>
+    <p id="loading-text">正在载入三维城市…</p>
+  </div>
+
+  <script src="/vendor/maplibre-gl.js"></script>
+  <script src="/3d-map.js"></script>
+</body>
+</html>

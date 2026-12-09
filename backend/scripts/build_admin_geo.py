@@ -14,7 +14,7 @@ SRC_PROV = "data/geo/cn_provinces_raw.json"
 SRC_CN = "data/geo/cn_100000.json"
 OUT = "data/geo/china_admin.geojson"
 
-SIMPLIFY = 0.01  # 度，约 1 km，低缩放显示足够
+SIMPLIFY = 0.002  # 度，约 220 m；再往下源数据本身也没有更多细节
 
 
 def simplify(geom):

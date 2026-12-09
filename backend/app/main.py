@@ -16,8 +16,9 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import analysis, imagery, roofs, vision
-from .config import AMAP_SECURITY_CODE, AMAP_TILE_URL, AMAP_WEB_KEY, STATIC_DIR
+from . import analysis, imagery, resources, roofs, vision
+from .config import (AMAP_SECURITY_CODE, AMAP_TILE_URL, AMAP_WEB_KEY, GEO_SIMPLIFY,
+                     STATIC_DIR)
 from .geo import polygon_ring, ring_area_m2
 
 app = FastAPI(title="碳减排规划 H5", version="0.1")
@@ -61,7 +62,33 @@ def _detect_roofs(polygon):
         raise HTTPException(400, str(error)) from error
     except roofs.RoofServiceError as error:
         raise HTTPException(503, str(error)) from error
-    return roofs.area_m2(selection), features, roof_area
+    return selection, roofs.area_m2(selection), features, roof_area
+
+
+def _solar_params(body):
+    """可用率、倾角、朝向、系统效率，缺省走常用值。"""
+    raw = body.get("params") or {}
+    if not isinstance(raw, dict):
+        raise HTTPException(400, "测算参数格式无效")
+    try:
+        usable = float(raw.get("usable_ratio", 0.55))
+        pr = float(raw.get("pr", 0.78))
+        aspect = float(raw.get("aspect", 0.0))
+        tilt = raw.get("tilt")
+        tilt = None if tilt in (None, "", "auto") else int(float(tilt))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "测算参数无效") from None
+    if not (0.2 <= usable <= 0.95) or not (0.5 <= pr <= 0.95) or not (-90 <= aspect <= 90):
+        raise HTTPException(400, "测算参数超出范围")
+    if tilt is not None and not (0 <= tilt <= 60):
+        raise HTTPException(400, "倾角超出范围")
+    return {"usable_ratio": usable, "pr": pr, "aspect": aspect, "tilt": tilt}
+
+
+def _resource_for(selection, params):
+    point = selection.centroid
+    return resources.site_resource(point.y, point.x, params["tilt"],
+                                   params["aspect"], params["pr"])
 
 
 def _site_shape(polygon):
@@ -75,9 +102,10 @@ def _site_shape(polygon):
     return selection
 
 
-def _roof_result(area, features, roof_area, with_features=True):
+def _roof_result(area, features, roof_area, params=None, resource=None, with_features=True):
     result = analysis.assess(area, {"count": len(features), "sum_area": roof_area,
-                                    "height_known": 0, "shapes": {}, "classes": {}})
+                                    "height_known": 0, "shapes": {}, "classes": {}},
+                             params, resource)
     result["roof_detection"] = {"model": "BONAI / LOFT", "imagery_zoom": roofs.ZOOM,
                                 "min_area_m2": roofs.MIN_ROOF_M2}
     if with_features:
@@ -91,8 +119,11 @@ def analyze(body: dict):
     polygon = body.get("polygon")
     if not polygon:
         raise HTTPException(400, "缺少 polygon")
-    area, features, roof_area = _detect_roofs(polygon)
-    return _roof_result(area, features, roof_area, body.get("with_features", True))
+    params = _solar_params(body)
+    selection, area, features, roof_area = _detect_roofs(polygon)
+    resource = _resource_for(selection, params)
+    return _roof_result(area, features, roof_area, params, resource,
+                        body.get("with_features", True))
 
 
 @app.post("/api/site/roof-edits")
@@ -127,9 +158,41 @@ def roof_edits(body: dict):
             "id": roof_id, "area": round(area, 1), "height": None, "score": score, "source": source,
         }})
         geometries.append(clipped)
-    result = _roof_result(roofs.area_m2(selection), features, roofs.area_m2(unary_union(geometries)))
+    params = _solar_params(body)
+    resource = _resource_for(selection, params)
+    result = _roof_result(roofs.area_m2(selection), features,
+                          roofs.area_m2(unary_union(geometries)), params, resource)
     result["roof_detection"]["manually_reviewed"] = True
     return result
+
+
+@app.post("/api/site/roof-merge")
+def roof_merge(body: dict):
+    """把选中的两个屋顶合并成一个轮廓（取并集），前端再按新的屋顶列表重算。"""
+    selection = _site_shape(body.get("polygon"))
+    items = body.get("features")
+    if not isinstance(items, list) or len(items) != 2:
+        raise HTTPException(400, "合并需要恰好两个屋顶")
+    geometries = []
+    for item in items:
+        try:
+            geometry = shape(item["geometry"])
+            if (geometry.geom_type not in {"Polygon", "MultiPolygon"}
+                    or not geometry.is_valid or geometry.is_empty or geometry.has_z):
+                raise ValueError
+        except (KeyError, ValueError, TypeError, AttributeError, shapely.errors.GEOSException):
+            raise HTTPException(400, "屋顶边界无效，无法合并") from None
+        geometries.append(geometry)
+    merged = unary_union([make_valid(geometry) for geometry in geometries])
+    clipped = unary_union(list(roofs.polygons(merged.intersection(selection))))
+    area = roofs.area_m2(clipped)
+    if not math.isfinite(area) or area < 0.1:
+        raise HTTPException(400, "合并后的屋顶无效")
+    ids = [item.get("properties", {}).get("id") for item in items]
+    roof_id = min([value for value in ids if type(value) is int], default=0)
+    return {"feature": {"type": "Feature", "geometry": mapping(clipped), "properties": {
+        "id": roof_id, "area": round(area, 1), "height": None, "score": None, "source": "edited",
+    }}}
 
 
 @app.get("/api/site/buildings")
@@ -139,7 +202,7 @@ def buildings(polygon: str = Query(...), limit: int = 2000):
     except ValueError as error:
         raise HTTPException(400, "圈选边界格式无效") from error
     limit = max(1, min(limit, MAX_FEATURES))
-    _, features, _ = _detect_roofs(selection)
+    _, _, features, _ = _detect_roofs(selection)
     return {"type": "FeatureCollection", "features": features[:limit]}
 
 
@@ -174,7 +237,7 @@ def geo_children(adcode: str):
             if not f.get("geometry"):
                 continue
             try:
-                g = make_valid(shape(f["geometry"])).simplify(0.004, True)
+                g = make_valid(shape(f["geometry"])).simplify(GEO_SIMPLIFY, preserve_topology=True)
             except Exception:  # noqa: BLE001
                 continue
             if g.is_empty:

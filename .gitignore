@@ -16,3 +16,6 @@ __pycache__/
 *.pth
 *.pt
 *.safetensors
+
+# 0.05° 旧版瓦片（已被 0.02° 取代），不入库
+/backend/static/data/hz-tiles/
