@@ -11,7 +11,9 @@ const MAX_TILES_LOW = 140;
 const MAX_TILES_FULL = 60;
 const FULL_LOD_ZOOM = 14;
 const tileRange = { tx: [5978, 6034], ty: [1490, 1526] };
-const HOME = { center: [120.1671, 30.2726], zoom: 13.6, pitch: 56, bearing: -22 };
+const HOME = { center: [120.1671, 30.2726], zoom: 14.6, pitch: 55, bearing: -22 };
+// 限制在主城范围：低缩放时少加载一多半瓦片，帧率更稳
+const BOUNDS = [[120.05, 30.10], [120.38, 30.42]];
 
 /* ---------- 坐标转换 ---------- */
 const A_ = 6378245.0, EE = 0.00669342162296594323;
@@ -56,11 +58,13 @@ const map = new maplibregl.Map({
   zoom: HOME.zoom,
   pitch: HOME.pitch,
   bearing: HOME.bearing,
-  minZoom: 11,
+  minZoom: 12,
   maxZoom: 18,
   maxPitch: 72,
+  maxBounds: BOUNDS,
   attributionControl: false,
-  dragRotate: true,
+  dragPan: false,       // 左键交给自定义环绕，右键自己实现平移
+  dragRotate: false,
   style: {
     version: 8,
     sources: {
@@ -194,21 +198,67 @@ async function syncTiles() {
   }
 }
 
-/* ---------- 自动旋转 ---------- */
-let spin = true;
+/* ---------- 交互：左键环绕 · 右键平移 · 滚轮缩放 ---------- */
+// 手感对齐 three.js OrbitControls / Google Earth：
+// 拖动改变视角而不改变相机中心，平移单独交给右键。
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const activePointers = new Set();
+let drag = null;
+
+function bindOrbit() {
+  const el = map.getCanvas();
+  el.style.cursor = "grab";
+  el.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  el.addEventListener("pointerdown", (e) => {
+    activePointers.add(e.pointerId);
+    if (drag || (e.button !== 0 && e.button !== 2)) return;
+    e.preventDefault();
+    drag = { id: e.pointerId, button: e.button, x: e.clientX, y: e.clientY };
+    try { el.setPointerCapture(e.pointerId); } catch (_) {}
+    el.style.cursor = e.button === 2 ? "move" : "grabbing";
+    setSpin(false);
+  });
+
+  el.addEventListener("pointermove", (e) => {
+    if (!drag || drag.id !== e.pointerId) return;
+    if (activePointers.size > 1) return;          // 双指交给原生捏合缩放
+    const dx = e.clientX - drag.x;
+    const dy = e.clientY - drag.y;
+    if (!dx && !dy) return;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+
+    if (drag.button === 0) {
+      // 绕中心环绕：横向改方位角，纵向改俯仰
+      map.jumpTo({
+        bearing: map.getBearing() - dx * 0.28,
+        pitch: clamp(map.getPitch() - dy * 0.26, 8, 70),
+      });
+    } else {
+      map.panBy([-dx, -dy], { animate: false });
+    }
+  });
+
+  const end = (e) => {
+    activePointers.delete(e.pointerId);
+    if (!drag || drag.id !== e.pointerId) return;
+    drag = null;
+    el.style.cursor = "grab";
+  };
+  el.addEventListener("pointerup", end);
+  el.addEventListener("pointercancel", end);
+}
+
+/* ---------- 自动旋转（默认关闭） ---------- */
+let spin = false;
 let lastTs = 0;
 function tick(ts) {
   const dt = lastTs ? Math.min(ts - lastTs, 64) : 16;
   lastTs = ts;
-  if (spin && !dragging) map.setBearing(map.getBearing() + dt * 0.006);
+  if (spin && !drag) map.setBearing(map.getBearing() + dt * 0.006);
   requestAnimationFrame(tick);
 }
-
-let dragging = false;
-map.on("dragstart", () => { dragging = true; });
-map.on("dragend", () => { dragging = false; });
-map.on("rotatestart", () => { dragging = true; });
-map.on("rotateend", () => { dragging = false; });
 
 function setSpin(on) {
   spin = on;
@@ -234,12 +284,13 @@ map.on("load", async () => {
         "#f0a13c"],
       "fill-extrusion-height": ["get", "h"],
       "fill-extrusion-base": 0,
-      "fill-extrusion-opacity": 0.95,
+      "fill-extrusion-opacity": 1,
       "fill-extrusion-vertical-gradient": true,
     },
   });
 
   await syncTiles();
+  bindOrbit();
   document.getElementById("loading").hidden = true;
   requestAnimationFrame(tick);
 });
